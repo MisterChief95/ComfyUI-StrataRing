@@ -46,47 +46,50 @@ def _discover_or_attach_rings(
     """Find or pack all qualifying homogeneous DiT ModuleLists on `diffusion_model`.
 
     With `max_pinned_ram_gb` set, blocks beyond that pinned-RAM budget stream from the checkpoint file.
-    The budget applies when a model is first packed.
+    Already packed rings are re-tiered when the budget changes.
     """
-    cached = _DM_RING_CACHE.get(dm)
-    if cached:
-        # Verify rings are still attached on `dm`
-        if all(getattr(dm, attr, None) is ring for attr, ring in cached.items()):
-            return cached
-
     rings: dict[str, StrataRingModuleList] = {}
     budget = None if max_pinned_ram_gb is None else int(max_pinned_ram_gb * (1024 ** 3))
     for attr in _CANDIDATE_BLOCK_ATTRS:
         obj = getattr(dm, attr, None)
         if isinstance(obj, StrataRingModuleList):
-            rings[attr] = obj
-            continue
-        if isinstance(obj, nn.ModuleList):
+            ring = obj
+            max_pinned = None if budget is None else budget // ring.slab_bytes
+            prev = (ring.max_pinned_blocks, len(ring._disk_plans))
+            ring.set_pinned_budget(max_pinned)
+            verb = "Re-tiered" if (ring.max_pinned_blocks, len(ring._disk_plans)) != prev else None
+        elif isinstance(obj, nn.ModuleList):
             spec = inspect_homogeneous_module_list(obj, min_blocks=4, min_total_bytes=128 * 1024 * 1024)
             if spec is None:
                 continue
             max_pinned = None if budget is None else budget // spec[1]
             ring = StrataRingModuleList(obj, device=device, enable_timing=True, max_pinned_blocks=max_pinned)
-            n_disk = len(ring._disk_plans)
-            if budget is not None:
-                budget = max(0, budget - (len(ring) - n_disk) * ring.slab_bytes)
-                if n_disk < len(ring) - max_pinned:
-                    print(f"[StrataRing] {len(ring) - max_pinned - n_disk} blocks over max_pinned_ram_gb were pinned anyway: "
-                          f"their weights are not file-backed (disk streaming needs ComfyUI DynamicVRAM loading)", flush=True)
             setattr(dm, attr, ring)
-            rings[attr] = ring
-            q_tag = " [quantized]" if ring.has_quantized_weights else ""
-            disk_tag = f", {n_disk} streamed from disk" if n_disk else ""
-            dma_tag = "PINNED_DMA" if ring.is_pinned_dma else "UNPINNED"
-            align_tag = ", 4KB-aligned" if ring.is_page_aligned else ""
-            print(
-                f"[StrataRing] Packed {type(dm).__name__}.{attr}{q_tag}: "
-                f"{len(ring)} x {ring.slab_bytes / (1024 ** 2):.1f} MB = {ring.total_gb:.2f} GB "
-                f"({(len(ring) - n_disk) * ring.slab_bytes / 1e9:.2f} GB pinned RAM{disk_tag}) "
-                f"[{dma_tag}{align_tag}] "
-                f"(2-slot ring = {2 * ring.slab_bytes / (1024 ** 2):.1f} MB VRAM, packed in {ring.pack_s:.2f}s)",
-                flush=True,
-            )
+            verb = "Packed"
+        else:
+            continue
+        rings[attr] = ring
+        n_disk = len(ring._disk_plans)
+        if budget is not None:
+            budget = max(0, budget - (len(ring) - n_disk) * ring.slab_bytes)
+        if verb is None:
+            continue
+        if n_disk < len(ring) - ring.max_pinned_blocks:
+            print(f"[StrataRing] {len(ring) - ring.max_pinned_blocks - n_disk} blocks over max_pinned_ram_gb were pinned anyway: "
+                  f"their weights are not file-backed (disk streaming needs ComfyUI DynamicVRAM loading)", flush=True)
+        q_tag = " [quantized]" if ring.has_quantized_weights else ""
+        disk_tag = f", {n_disk} streamed from disk" if n_disk else ""
+        dma_tag = "PINNED_DMA" if ring.is_pinned_dma else "UNPINNED"
+        align_tag = ", 4KB-aligned" if ring.is_page_aligned else ""
+        time_tag = f", packed in {ring.pack_s:.2f}s" if verb == "Packed" else ""
+        print(
+            f"[StrataRing] {verb} {type(dm).__name__}.{attr}{q_tag}: "
+            f"{len(ring)} x {ring.slab_bytes / (1024 ** 2):.1f} MB = {ring.total_gb:.2f} GB "
+            f"({(len(ring) - n_disk) * ring.slab_bytes / 1e9:.2f} GB pinned RAM{disk_tag}) "
+            f"[{dma_tag}{align_tag}] "
+            f"(2-slot ring = {2 * ring.slab_bytes / (1024 ** 2):.1f} MB VRAM{time_tag})",
+            flush=True,
+        )
 
     if not rings:
         raise RuntimeError(
@@ -534,8 +537,7 @@ class StrataRingOffload:
                         "tooltip": (
                             "Read blocks beyond max_pinned_ram_gb from the checkpoint file each step (unbuffered NVMe "
                             "reads) instead of pinning the whole model in host RAM. Only hides behind compute when a "
-                            "block computes slower than it reads, e.g. long or high-res video. Applies when the model "
-                            "is first packed."
+                            "block computes slower than it reads, e.g. long or high-res video."
                         ),
                     },
                 ),

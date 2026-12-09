@@ -457,10 +457,23 @@ def test_disk_tier_parity() -> None:
                 assert (h - y_ref).abs().max().item() == 0.0
                 ring.set_layer_patches(None, {})
                 ring.release_gpu()
+            # Re-tier the packed ring: all pinned, then back to mostly disk
+            for retier, n_disk in ((None, 0), (1, n_layers - 1)):
+                ring.set_pinned_budget(retier)
+                assert len(ring._disk_plans) == n_disk
+                assert sum(s is None for s in ring._host_slabs) == n_disk
+                ring.ensure_gpu_ready(device=device)
+                with torch.inference_mode():
+                    h = x
+                    for _ in range(3):
+                        for blk in ring:
+                            h = blk(h)
+                assert (h - y_ref).abs().max().item() == 0.0, f"Re-tier mismatch (N={n_layers}, budget={retier})"
+                ring.release_gpu()
             ring.release_all()
             f.close()
             os.remove(path)
-    print("PASS: test_disk_tier_parity (all-disk & mixed tiers, VRAM residents, reader restart, exact 0.0 diff)")
+    print("PASS: test_disk_tier_parity (all-disk & mixed tiers, re-tiering, VRAM residents, reader restart, exact 0.0 diff)")
 
 
 if __name__ == "__main__":

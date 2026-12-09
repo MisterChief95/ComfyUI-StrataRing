@@ -466,8 +466,7 @@ class StrataRingModuleList(nn.Module):
         enable_timing: bool = True,
         max_pinned_blocks: Optional[int] = None,
     ):
-        """`max_pinned_blocks`: pin at most this many (interleaved) blocks in host RAM and stream the
-        rest from their checkpoint file on every step. None pins all blocks."""
+        """`max_pinned_blocks`: see `set_pinned_budget`. None pins all blocks."""
         super().__init__()
         spec = inspect_homogeneous_module_list(orig_blocks, min_blocks=2, min_total_bytes=0)
         if spec is None:
@@ -502,23 +501,17 @@ class StrataRingModuleList(nn.Module):
         self._host_slabs: list[Optional[torch.Tensor]] = []
         self._slot_templates: list[nn.Module] = []
         self._disk_plans: dict[int, _DiskPlan] = {}
-        # Disk-tier blocks keep their original (mmap-backed, not resident) tensors for state_dict()
-        self._disk_src: dict[int, dict[str, torch.Tensor]] = {}
-        disk_file_ref = None
-        pinned_idx = set(range(self._n_layers))
-        if max_pinned_blocks is not None:
-            pinned_idx = _compute_interleaved_resident_indices(self._n_layers, max_pinned_blocks)
+        # File-backed blocks keep their original (mmap-backed) tensors so `set_pinned_budget` can move them
+        # between tiers, and `state_dict()` can serve disk-tier blocks. Other blocks are always pinned.
+        self._src: dict[int, dict[str, torch.Tensor]] = {}
         for i in range(self._n_layers):
             blk = orig_blocks[i]
             p_map = dict(blk.named_parameters())
             b_map = dict(blk.named_buffers())
             raws = [(p_map[e.name].data if e.is_param else b_map[e.name], e) for e in self._entries]
-            built = None if i in pinned_idx else _build_disk_plan(raws)
-            if built is not None and disk_file_ref in (None, built[1]):
-                disk_file_ref = built[1]
-                self._disk_plans[i] = built[0]
-                self._disk_src[i] = {e.name: raw for raw, e in raws}
-                slab = None
+            slab = None
+            if any(n >= _DISK_MIN_PART_BYTES and _file_slice(src) is not None for raw, e in raws for _, n, src in _slab_parts(raw, e)):
+                self._src[i] = {e.name: raw for raw, e in raws}
             else:
                 slab = _alloc_pinned_slab(self.slab_bytes)
             for raw, e in raws:
@@ -543,21 +536,15 @@ class StrataRingModuleList(nn.Module):
                 if _libc_trim is not None:
                     _libc_trim(0)
         # Disk tier: one unbuffered handle and two pinned staging buffers filled by an I/O thread
+        self._disk_file_ref: Optional[int] = None
         self._disk_handle: Optional[int] = None
         self._staging: list[torch.Tensor] = []
         self._disk_order: list[int] = []
         self._reader: Optional[threading.Thread] = None
-        if self._disk_plans:
-            self._disk_handle = _open_unbuffered(disk_file_ref)
-            staging_bytes = max(sum(r[1] for r in p.runs) for p in self._disk_plans.values())
-            self._staging = [_alloc_pinned_slab(staging_bytes) for _ in range(2)]
-            assert all(s.data_ptr() % _IO_ALIGN == 0 for s in self._staging)
+        self._gpu_ready: bool = False
+        self.max_pinned_blocks: int = -1
+        self.set_pinned_budget(max_pinned_blocks)
         self.pack_s: float = time.perf_counter() - t0
-        first_pinned = next((s for s in self._host_slabs if s is not None), None)
-        if first_pinned is None:
-            first_pinned = self._staging[0]
-        self.is_pinned_dma: bool = first_pinned.is_pinned()
-        self.is_page_aligned: bool = first_pinned.data_ptr() % 4096 == 0
         if _libc_trim is not None:
             _libc_trim(0)
 
@@ -603,7 +590,6 @@ class StrataRingModuleList(nn.Module):
         gc.collect()
 
         # 3. GPU arena state (allocated lazily by `ensure_gpu_ready()`)
-        self._gpu_ready: bool = False
         self._dev_slabs: list[torch.Tensor] = []
         self._resident_indices: set[int] = set()
         self._resident_slabs: dict[int, torch.Tensor] = {}
@@ -641,6 +627,51 @@ class StrataRingModuleList(nn.Module):
     def __len__(self) -> int:
         return self._n_layers
 
+    def set_pinned_budget(self, max_pinned_blocks: Optional[int]) -> None:
+        """Pin at most `max_pinned_blocks` interleaved blocks in host RAM and stream the other file-backed
+        blocks from their checkpoint file on every step (None pins all). Re-tiers an already packed ring."""
+        n_pinned = self._n_layers if max_pinned_blocks is None else min(self._n_layers, max_pinned_blocks)
+        if n_pinned == self.max_pinned_blocks:
+            return
+        self.max_pinned_blocks = n_pinned
+        self.release_gpu()
+        pinned_idx = _compute_interleaved_resident_indices(self._n_layers, n_pinned)
+        for i, src in self._src.items():
+            raws = [(src[e.name], e) for e in self._entries]
+            if i not in pinned_idx:
+                if i in self._disk_plans:
+                    continue
+                built = _build_disk_plan(raws)
+                if built is not None and self._disk_file_ref in (None, built[1]):
+                    self._disk_file_ref = built[1]
+                    self._disk_plans[i] = built[0]
+                    self._host_slabs[i] = None
+                    continue
+            if self._host_slabs[i] is None:
+                slab = _alloc_pinned_slab(self.slab_bytes)
+                for raw, e in raws:
+                    _pack_entry_into_slab(slab, raw, e)
+                self._host_slabs[i] = slab
+                self._disk_plans.pop(i, None)
+
+        if self._disk_plans:
+            if self._disk_handle is None:
+                self._disk_handle = _open_unbuffered(self._disk_file_ref)
+            staging_bytes = max(sum(r[1] for r in p.runs) for p in self._disk_plans.values())
+            if not self._staging or self._staging[0].numel() < staging_bytes:
+                self._staging = [_alloc_pinned_slab(staging_bytes) for _ in range(2)]
+                assert all(s.data_ptr() % _IO_ALIGN == 0 for s in self._staging)
+        else:
+            self._staging = []
+            if self._disk_handle is not None:
+                _close_unbuffered(self._disk_handle)
+                self._disk_handle = None
+        first_pinned = next((s for s in self._host_slabs if s is not None), None)
+        if first_pinned is None:
+            first_pinned = self._staging[0]
+        self.is_pinned_dma: bool = first_pinned.is_pinned()
+        self.is_page_aligned: bool = first_pinned.data_ptr() % 4096 == 0
+
     def _save_to_state_dict(
         self,
         destination: dict[str, torch.Tensor],
@@ -657,7 +688,7 @@ class StrataRingModuleList(nn.Module):
         for i, slab in enumerate(self._host_slabs):
             p_idx = f"{prefix}{i}."
             for e in self._entries:
-                destination[p_idx + e.name] = self._disk_src[i][e.name] if slab is None else _materialize_entry_view(slab, e)
+                destination[p_idx + e.name] = self._src[i][e.name] if slab is None else _materialize_entry_view(slab, e)
 
     @property
     def num_resident_blocks(self) -> int:
@@ -839,7 +870,7 @@ class StrataRingModuleList(nn.Module):
         self.release_gpu()
         self._host_slabs = []
         self._disk_plans.clear()
-        self._disk_src.clear()
+        self._src.clear()
         self._staging = []
         if self._disk_handle is not None:
             _close_unbuffered(self._disk_handle)

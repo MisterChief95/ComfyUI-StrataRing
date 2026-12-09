@@ -130,7 +130,11 @@ def _set_nested_tensor(
                 old.requires_grad_(False)
             old.data = new_tensor
         else:
-            setattr(parent, leaf, nn.Parameter(new_tensor, requires_grad=False))
+            p = nn.Parameter(new_tensor, requires_grad=False)
+            if type(new_tensor) is not torch.Tensor:
+                # QuantizedTensor detach (inside nn.Parameter) clones _params; keep the scales aliased to the slab
+                p._params = new_tensor._params
+            setattr(parent, leaf, p)
     else:
         parent._buffers[leaf] = new_tensor
 

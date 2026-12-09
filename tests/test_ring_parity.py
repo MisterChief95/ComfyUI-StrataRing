@@ -200,7 +200,7 @@ def test_minimax_h3_ltx2_prefetch_queue_pattern():
 
 def test_quantized_tensor_int8_convrot_parity_and_lora():
     """Verify QuantizedTensor (int8_convrot / fp8 / nvfp4) zero-copy slab packing, streaming, and weight_function LoRA."""
-    from dataclasses import dataclass
+    from dataclasses import dataclass, replace
 
     @dataclass
     class _FakeInt8Params:
@@ -228,8 +228,9 @@ def test_quantized_tensor_int8_convrot_parity_and_lora():
         @classmethod
         def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
             if func is torch.ops.aten.detach.default:
+                # Like comfy_kitchen: detach shares qdata but clones the params tensors
                 t = args[0]
-                return cls(t._qdata, t._layout_cls, t._params)
+                return cls(t._qdata, t._layout_cls, replace(t._params, scale=t._params.scale.clone()))
             raise NotImplementedError(func)
 
     class _QuantLinear(nn.Module):

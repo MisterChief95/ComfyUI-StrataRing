@@ -593,12 +593,10 @@ class StrataRingModuleList(nn.Module):
         self._start_slot: int = 0
         self._initialized_events: bool = False
 
-        # Active per-block GPU patch hooks: layer_idx -> list[(entry, patch_fn)]
-        # Plain tensors mutate transient GPU slab view in-place; QuantizedTensor entries
-        # attach transiently via ComfyUI's `weight_function` / `bias_function` hooks.
+        # Active per-block GPU patch hooks: layer_idx -> list[(entry, patch_fn)], each mutating the entry's
+        # GPU slab view in place (a QuantizedTensor view for quantized entries)
         self._active_patch_fingerprint: Any = None
         self._layer_patch_fns: dict[int, list[tuple[_SlabEntry, Callable[[torch.Tensor], None]]]] = {}
-        self._quant_layer_patch_fns: dict[int, list[tuple[_SlabEntry, Callable[[torch.Tensor], torch.Tensor]]]] = {}
         self._resident_patched_fingerprint: Any = None
 
         # Telemetry accumulators
@@ -869,7 +867,6 @@ class StrataRingModuleList(nn.Module):
             _close_unbuffered(self._disk_handle)
             self._disk_handle = None
         self._layer_patch_fns.clear()
-        self._quant_layer_patch_fns.clear()
         self._active_patch_fingerprint = None
         gc.collect()
 
@@ -888,31 +885,12 @@ class StrataRingModuleList(nn.Module):
             return
 
         resolved: dict[int, list[tuple[_SlabEntry, Callable[[torch.Tensor], None]]]] = {}
-        resolved_quant: dict[int, list[tuple[_SlabEntry, Callable[[torch.Tensor], torch.Tensor]]]] = {}
         for idx, items in layer_patch_fns.items():
-            resolved_items: list[tuple[_SlabEntry, Callable[[torch.Tensor], None]]] = []
-            resolved_q_items: list[tuple[_SlabEntry, Callable[[torch.Tensor], torch.Tensor]]] = []
-            for param_name, fn in items:
-                entry = self._entry_by_name.get(param_name)
-                if entry is None:
-                    continue
-                if entry.quant is not None:
-                    def _make_qwrap(inner_fn: Callable[[torch.Tensor], None]) -> Callable[[torch.Tensor], torch.Tensor]:
-                        def _wrap(w: torch.Tensor) -> torch.Tensor:
-                            inner_fn(w)
-                            return w
-                        return _wrap
-
-                    resolved_q_items.append((entry, _make_qwrap(fn)))
-                else:
-                    resolved_items.append((entry, fn))
+            resolved_items = [(self._entry_by_name[name], fn) for name, fn in items if name in self._entry_by_name]
             if resolved_items:
                 resolved[idx] = resolved_items
-            if resolved_q_items:
-                resolved_quant[idx] = resolved_q_items
 
         self._layer_patch_fns = resolved
-        self._quant_layer_patch_fns = resolved_quant
         self._active_patch_fingerprint = fingerprint
         # Invalidate any already-prefetched streamed slot so it gets freshly patched
         self._slot_loaded_idx = [-1] * len(self._slot_loaded_idx)
@@ -931,8 +909,7 @@ class StrataRingModuleList(nn.Module):
                 patch_list = self._layer_patch_fns.get(idx)
                 if patch_list:
                     for entry, fn in patch_list:
-                        view = r_slab[entry.offset : entry.offset + entry.nbytes].view(entry.dtype).view(entry.shape)
-                        fn(view)
+                        fn(_materialize_entry_view(r_slab, entry))
         self._resident_patched_fingerprint = self._active_patch_fingerprint
 
     def reset_stats(self) -> None:
@@ -1047,8 +1024,7 @@ class StrataRingModuleList(nn.Module):
         slab = self._dev_slabs[slot]
         with torch.inference_mode():
             for entry, fn in patch_list:
-                view = slab[entry.offset : entry.offset + entry.nbytes].view(entry.dtype).view(entry.shape)
-                fn(view)
+                fn(_materialize_entry_view(slab, entry))
 
     def __getitem__(self, idx: int | slice) -> _RingBlockCallable | list[_RingBlockCallable]:
         """Return lazy block proxy (or slice of proxies) with zero premature DMA."""
@@ -1114,24 +1090,6 @@ class StrataRingModuleList(nn.Module):
 
         return out
 
-    def _call_block_with_quant_patches(self, blk: nn.Module, idx: int, args: tuple, kwargs: dict) -> Any:
-        q_patches = self._quant_layer_patch_fns.get(idx)
-        if not q_patches:
-            return blk(*args, **kwargs)
-        restores: list[tuple[nn.Module, str, list]] = []
-        try:
-            for entry, wf in q_patches:
-                parent, leaf = _get_parent_and_leaf(blk, entry.name)
-                attr = "bias_function" if leaf == "bias" else "weight_function"
-                if hasattr(parent, attr):
-                    prev = getattr(parent, attr)
-                    restores.append((parent, attr, prev))
-                    setattr(parent, attr, [*prev, wf])
-            return blk(*args, **kwargs)
-        finally:
-            for parent, attr, prev in reversed(restores):
-                setattr(parent, attr, prev)
-
     def _exec_resident(self, idx: int, args: tuple, kwargs: dict) -> Any:
         compute_stream = torch.cuda.current_stream(self._device)
         blk = self._layers[idx]
@@ -1139,11 +1097,11 @@ class StrataRingModuleList(nn.Module):
             cs = torch.cuda.Event(enable_timing=True)
             ce = torch.cuda.Event(enable_timing=True)
             cs.record(compute_stream)
-            out = self._call_block_with_quant_patches(blk, idx, args, kwargs)
+            out = blk(*args, **kwargs)
             ce.record(compute_stream)
             self._comp_events.append((cs, ce))
             return out
-        return self._call_block_with_quant_patches(blk, idx, args, kwargs)
+        return blk(*args, **kwargs)
 
     def _exec_streamed(self, slot: int, idx: int, args: tuple, kwargs: dict) -> Any:
         compute_stream = torch.cuda.current_stream(self._device)
@@ -1155,13 +1113,13 @@ class StrataRingModuleList(nn.Module):
             cs.record(compute_stream)
             if self._layer_patch_fns:
                 self._apply_slot_patches(slot, idx)
-            out = self._call_block_with_quant_patches(blk, idx, args, kwargs)
+            out = blk(*args, **kwargs)
             ce.record(compute_stream)
             self._comp_events.append((cs, ce))
         else:
             if self._layer_patch_fns:
                 self._apply_slot_patches(slot, idx)
-            out = self._call_block_with_quant_patches(blk, idx, args, kwargs)
+            out = blk(*args, **kwargs)
         self._comp_done[slot].record(compute_stream)
         return out
 

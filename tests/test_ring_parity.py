@@ -199,7 +199,8 @@ def test_minimax_h3_ltx2_prefetch_queue_pattern():
 
 
 def test_quantized_tensor_int8_convrot_parity_and_lora():
-    """Verify QuantizedTensor (int8_convrot / fp8 / nvfp4) zero-copy slab packing, streaming, and weight_function LoRA."""
+    """Verify QuantizedTensor (int8_convrot / fp8 / nvfp4) zero-copy slab packing, streaming, and LoRA baked in by
+    requantizing the slot in place (quantized kernels keep receiving a quantized weight)."""
     from dataclasses import dataclass, replace
 
     @dataclass
@@ -225,12 +226,22 @@ def test_quantized_tensor_int8_convrot_parity_and_lora():
         def dequantize(self) -> torch.Tensor:
             return self._qdata.to(self._params.orig_dtype) * self._params.scale.to(self._params.orig_dtype)
 
+        def requantize_from_float(self, w: torch.Tensor, scale: str, stochastic_rounding: int) -> "_FakeQuantizedTensor":
+            s = w.float().abs().amax(dim=1, keepdim=True) / 127
+            q = (w.float() / s).round().clamp(-127, 127).to(torch.int8)
+            return type(self)(q, self._layout_cls, replace(self._params, scale=s))
+
         @classmethod
         def __torch_dispatch__(cls, func, types, args=(), kwargs=None):
             if func is torch.ops.aten.detach.default:
                 # Like comfy_kitchen: detach shares qdata but clones the params tensors
                 t = args[0]
                 return cls(t._qdata, t._layout_cls, replace(t._params, scale=t._params.scale.clone()))
+            if func is torch.ops.aten.copy_.default:
+                dst, src = args[0], args[1]
+                dst._qdata.copy_(src._qdata)
+                dst._params.scale.copy_(src._params.scale)
+                return dst
             raise NotImplementedError(func)
 
     class _QuantLinear(nn.Module):
@@ -243,10 +254,8 @@ def test_quantized_tensor_int8_convrot_parity_and_lora():
             self.weight_function: list = []
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
-            w = self.weight.dequantize()
-            for fn in self.weight_function:
-                w = fn(w)
-            return torch.nn.functional.linear(x, w)
+            assert not self.weight_function
+            return torch.nn.functional.linear(x, self.weight.dequantize())
 
     class _QuantBlock(nn.Module):
         def __init__(self, dim: int):
@@ -299,16 +308,28 @@ def test_quantized_tensor_int8_convrot_parity_and_lora():
         diff = (h - y_ref).abs().max().item()
         assert diff == 0.0, f"QuantizedTensor parity mismatch (res={num_res}): {diff}"
 
-    # Verify LoRA weight_function hook runs and cleanly unbinds back to bit-exact base
+    # LoRA is applied to the dequantized weight and requantized into the slot in place, in every cache mode
     delta = torch.full((dim * 2, dim), 0.005, device="cuda", dtype=torch.bfloat16)
-    ring.ensure_gpu_ready(cache_vram_gb=0.0)
-    ring.set_layer_patches("q_lora", {0: [("fc1.weight", lambda w: w.add_(delta))]})
-    with torch.inference_mode():
-        h_lora = x
-        for _ in range(2):
-            for blk in ring:
-                h_lora = blk(h_lora)
-    assert (h_lora - y_ref).abs().max().item() > 0.0, "Quantized LoRA hook had no effect!"
+
+    def requant_lora(qt):
+        w = qt.dequantize()
+        w.add_(delta)
+        qt.copy_(qt.requantize_from_float(w, scale="recalculate", stochastic_rounding=0))
+
+    lora_outs = []
+    for num_res in (0, n_layers):
+        cache_gb = 0.0 if num_res == 0 else (num_res * ring.slab_bytes + 4096) / (1024 ** 3)
+        ring.release_gpu()
+        ring.ensure_gpu_ready(cache_vram_gb=cache_gb)
+        ring.set_layer_patches(("q_lora", num_res), {0: [("fc1.weight", requant_lora)]})
+        with torch.inference_mode():
+            h_lora = x
+            for _ in range(2):
+                for blk in ring:
+                    h_lora = blk(h_lora)
+        lora_outs.append(h_lora)
+    assert (lora_outs[0] - y_ref).abs().max().item() > 0.0, "Quantized LoRA had no effect!"
+    assert torch.equal(lora_outs[0], lora_outs[1]), "Quantized LoRA differs between streamed and resident blocks"
 
     ring.set_layer_patches("q_clean", {})
     with torch.inference_mode():
@@ -318,7 +339,7 @@ def test_quantized_tensor_int8_convrot_parity_and_lora():
                 h_restored = blk(h_restored)
     assert (h_restored - y_ref).abs().max().item() == 0.0, "Quantized unpatch did not restore exact base!"
     ring.release_all()
-    print("PASS: test_quantized_tensor_int8_convrot_parity_and_lora (exact 0.0 diff + LoRA weight_function)")
+    print("PASS: test_quantized_tensor_int8_convrot_parity_and_lora (exact 0.0 diff + requantized LoRA, streamed == resident)")
 
 
 def test_streamed_large_lora_zero_vram_parity() -> None:

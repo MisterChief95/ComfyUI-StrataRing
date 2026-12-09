@@ -264,6 +264,7 @@ def _compile_layer_patch_fns(
     for 0 MB resident LoRA VRAM.
     """
     import comfy.lora
+    import comfy.utils
 
     prefix = f"diffusion_model.{attr}."
     patch_bytes = _estimate_patch_bytes(raw_patches, prefix)
@@ -319,9 +320,26 @@ def _compile_layer_patch_fns(
 
                 ops.append(_make_fallback(key, staged_one))
 
-        if len(ops) == 1:
+        if not ops:
+            continue
+        if entry.quant is not None:
+            # Like ComfyUI's dynamic LoRA cast: patch the dequantized weight, then requantize it in place with
+            # recalculated scales and stochastic rounding seeded by the module name, so quantized kernels
+            # (e.g. H3 Optimizations' ConvRot INT8) keep receiving a quantized weight
+            seed = comfy.utils.string_to_seed(key.rsplit(".", 1)[0])
+
+            def _make_requant(chain: list[Callable[[torch.Tensor], None]], seed: int) -> Callable[[torch.Tensor], None]:
+                def _apply_requant(qt: torch.Tensor) -> None:
+                    w = qt.dequantize()
+                    for op in chain:
+                        op(w)
+                    qt.copy_(qt.requantize_from_float(w, scale="recalculate", stochastic_rounding=seed))
+                return _apply_requant
+
+            compiled.setdefault(layer_idx, []).append((param_name, _make_requant(ops, seed)))
+        elif len(ops) == 1:
             compiled.setdefault(layer_idx, []).append((param_name, ops[0]))
-        elif ops:
+        else:
             def _make_chain(chain: list[Callable[[torch.Tensor], None]]) -> Callable[[torch.Tensor], None]:
                 def _apply_chain(weight_view: torch.Tensor) -> None:
                     for op in chain:

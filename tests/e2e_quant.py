@@ -141,7 +141,7 @@ def _run(args: argparse.Namespace) -> None:
     with torch.inference_mode():
         out = {k: v.float().cpu() for k, v in call().items()}  # warm-up (also first-call pack/compile)
         for ring in rings.values():
-            info["quant_patch_fns"] = sum(len(v) for v in ring._quant_layer_patch_fns.values())
+            info["quant_patch_fns"] = sum(e.quant is not None for v in ring._layer_patch_fns.values() for e, _ in v)
             info["plain_patch_fns"] = sum(len(v) for v in ring._layer_patch_fns.values())
             assert info["quant_patch_fns"] + info["plain_patch_fns"] == info.get("lora_block_keys", 0), \
                 "LoRA patches did not all reach the streamed blocks"

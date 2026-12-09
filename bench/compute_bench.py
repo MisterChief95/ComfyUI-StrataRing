@@ -28,8 +28,7 @@ def ram(tag):
     vm = psutil.virtual_memory()
     print(f"[ram] {tag:28s} wset={m.rss / 2**30:6.2f} GB peak_wset={m.peak_wset / 2**30:6.2f} GB "
           f"private={m.private / 2**30:6.2f} GB peak_private={m.peak_pagefile / 2**30:6.2f} GB "
-          f"sys_avail={vm.available / 2**30:6.2f} GB "
-          f"torch_pinned={next((v for k, v in torch.cuda.host_memory_stats().items() if 'reserved_bytes' in k and 'current' in k), 0) / 2**30:5.2f} GB", flush=True)
+          f"sys_avail={vm.available / 2**30:6.2f} GB", flush=True)
 
 
 import comfy_aimdo.control  # noqa: E402

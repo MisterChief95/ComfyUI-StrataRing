@@ -37,8 +37,10 @@ def open_unbuffered(path):
 def pread(h, ptr, off, n):
     ov = OVERLAPPED(0, 0, off & 0xFFFFFFFF, off >> 32, None)
     got = wt.DWORD(0)
-    if not k32.ReadFile(h, ptr, n, ctypes.byref(got), ctypes.byref(ov)) or got.value != n:
+    if not k32.ReadFile(h, ptr, n, ctypes.byref(got), ctypes.byref(ov)):
         raise ctypes.WinError(ctypes.get_last_error())
+    if got.value <= n - ALIGN:  # only a sector-rounded tail may lie past EOF
+        raise OSError(f"short read: {got.value} of {n} bytes at {off}")
 
 
 def read_range(handles, buf_ptr, off, n, chunk):

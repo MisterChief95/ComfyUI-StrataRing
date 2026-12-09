@@ -70,6 +70,9 @@ def _discover_or_attach_rings(
             n_disk = len(ring._disk_plans)
             if budget is not None:
                 budget = max(0, budget - (len(ring) - n_disk) * ring.slab_bytes)
+                if n_disk < len(ring) - max_pinned:
+                    print(f"[StrataRing] {len(ring) - max_pinned - n_disk} blocks over max_pinned_ram_gb were pinned anyway: "
+                          f"their weights are not file-backed (disk streaming needs ComfyUI DynamicVRAM loading)", flush=True)
             setattr(dm, attr, ring)
             rings[attr] = ring
             q_tag = " [quantized]" if ring.has_quantized_weights else ""

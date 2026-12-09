@@ -299,7 +299,9 @@ def _compile_layer_patch_fns(
         target_dtype = entry.quant.orig_dtype if entry.quant is not None else entry.dtype
         ops: list[Callable[[torch.Tensor], None]] = []
         for p in patch_list:
-            fast_op = _try_build_fast_lora_op(p, device, target_dtype, stream_from_cpu=stream_from_cpu)
+            # Quantized weights get requantized, so a one-ulp difference from ComfyUI's LoRA math flips int8 values:
+            # use `calculate_weight` for them to match ComfyUI exactly
+            fast_op = None if entry.quant is not None else _try_build_fast_lora_op(p, device, target_dtype, stream_from_cpu=stream_from_cpu)
             if fast_op is not None:
                 ops.append(fast_op)
             else:

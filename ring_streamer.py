@@ -28,6 +28,7 @@ from __future__ import annotations
 import ctypes
 import dataclasses
 import gc
+import mmap
 import os
 import queue
 import threading
@@ -229,8 +230,10 @@ def _build_disk_plan(raws: list[tuple[torch.Tensor, _SlabEntry]]) -> Optional[tu
 
 def _alloc_pinned_slab(nbytes: int) -> torch.Tensor:
     # pin_memory=True goes through torch's caching host allocator, which rounds every block up to a
-    # power of two (a 370 MB slab costs 512 MB) and never returns freed blocks. Register exact-size RAM instead.
-    slab = torch.empty(nbytes, dtype=torch.uint8)
+    # power of two (a 370 MB slab costs 512 MB) and never returns freed blocks. torch.empty is no better on
+    # Windows, where mimalloc keeps freed slabs committed. Register an exact-size anonymous mapping instead:
+    # page-aligned, and unmapped as soon as the last tensor on it is freed.
+    slab = torch.frombuffer(mmap.mmap(-1, nbytes), dtype=torch.uint8)
     if torch.cuda.cudart().cudaHostRegister(slab.data_ptr(), nbytes, 0) != torch.cuda.cudart().cudaError.success:
         raise RuntimeError(f"cudaHostRegister failed for a {nbytes / 2 ** 20:.0f} MB slab")
     weakref.finalize(slab, torch.cuda.cudart().cudaHostUnregister, slab.data_ptr())

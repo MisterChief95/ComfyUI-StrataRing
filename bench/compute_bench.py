@@ -1,9 +1,11 @@
 """Load a model the way ComfyUI does (DynamicVRAM/aimdo on), report host RAM through load and
 Strata packing, then sample with random conditioning in pure_ring_min_vram and print Strata stats.
 
-Usage: python bench/compute_bench.py krea2 <model> <width> <height> [steps]
-       python bench/compute_bench.py h3 <model> <width> <height> <frames> [steps]
+Usage: python bench/compute_bench.py krea2 <model> <width> <height> [--steps N]
+       python bench/compute_bench.py h3 <model> <width> <height> --frames F [--steps N]
+Options: --pinned-gb G (Strata max_pinned_ram_gb, 0 = pin all), --save out.pt (final latent, for parity)
 """
+import argparse
 import gc
 import importlib
 import os
@@ -26,7 +28,8 @@ def ram(tag):
     vm = psutil.virtual_memory()
     print(f"[ram] {tag:28s} wset={m.rss / 2**30:6.2f} GB peak_wset={m.peak_wset / 2**30:6.2f} GB "
           f"private={m.private / 2**30:6.2f} GB peak_private={m.peak_pagefile / 2**30:6.2f} GB "
-          f"sys_avail={vm.available / 2**30:6.2f} GB", flush=True)
+          f"sys_avail={vm.available / 2**30:6.2f} GB "
+          f"torch_pinned={next((v for k, v in torch.cuda.host_memory_stats().items() if 'reserved_bytes' in k and 'current' in k), 0) / 2**30:5.2f} GB", flush=True)
 
 
 import comfy_aimdo.control  # noqa: E402
@@ -59,9 +62,17 @@ def file_slice_coverage(blocks):
 
 
 def main():
-    kind, path, w, h = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
-    frames = int(sys.argv[5]) if kind == "h3" else 0
-    steps = int(sys.argv[6 if kind == "h3" else 5]) if len(sys.argv) > (6 if kind == "h3" else 5) else 2
+    ap = argparse.ArgumentParser()
+    ap.add_argument("kind", choices=("krea2", "h3"))
+    ap.add_argument("path")
+    ap.add_argument("w", type=int)
+    ap.add_argument("h", type=int)
+    ap.add_argument("--frames", type=int, default=73)
+    ap.add_argument("--steps", type=int, default=2)
+    ap.add_argument("--pinned-gb", type=float, default=0.0)
+    ap.add_argument("--save")
+    a = ap.parse_args()
+    kind, path, w, h, frames, steps = a.kind, a.path, a.w, a.h, a.frames, a.steps
     ram("start")
     t0 = time.perf_counter()
     model = comfy.sd.load_diffusion_model(path)
@@ -83,16 +94,18 @@ def main():
         latent, _ = h3n._empty_av_latent(w, h, frames)
     negative = [[torch.zeros_like(ctx), {}]]
 
-    m = strata.StrataRingOffload().apply(model, "pure_ring_min_vram", 0.0, 3.5, False, True)[0]
+    m = strata.StrataRingOffload().apply(model, "pure_ring_min_vram", 0.0, 3.5, False, True, a.pinned_gb)[0]
     ram("after strata pack")
     gc.collect()
 
     for run in range(2):
         t0 = time.perf_counter()
-        comfy_nodes.common_ksampler(m, 0, steps, 1.0, "euler", "simple", positive, negative, latent)
+        out = comfy_nodes.common_ksampler(m, 0, steps, 1.0, "euler", "simple", positive, negative, latent)[0]["samples"]
         torch.cuda.synchronize()
         print(f"run {run}: sampling {steps} steps wall {time.perf_counter() - t0:.2f}s", flush=True)
         ram(f"after run {run}")
+    if a.save:
+        torch.save(list(out.unbind()) if out.is_nested else [out], a.save)
     for attr, ring in strata._DM_RING_CACHE[dm].items():
         comp = sorted(s.elapsed_time(e) for s, e in ring._comp_events) if ring._comp_events else []
         if comp:

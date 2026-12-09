@@ -3,7 +3,8 @@ Strata packing, then sample with random conditioning in pure_ring_min_vram and p
 
 Usage: python bench/compute_bench.py krea2 <model> <width> <height> [--steps N]
        python bench/compute_bench.py h3 <model> <width> <height> --frames F [--steps N]
-Options: --pinned-gb G (Strata max_pinned_ram_gb, 0 = pin all), --save out.pt (final latent, for parity)
+Options: --pinned-gb G (Strata max_pinned_ram_gb, 0 = pin all), --save out.pt (final latent, for parity),
+         --lora path.safetensors (strength 1.0)
 """
 import argparse
 import gc
@@ -41,6 +42,7 @@ comfy.model_patcher.CoreModelPatcher = comfy.model_patcher.ModelPatcherDynamic
 comfy.memory_management.aimdo_enabled = True
 
 import comfy.sd  # noqa: E402
+import comfy.utils  # noqa: E402
 import nodes as comfy_nodes  # noqa: E402
 
 strata = importlib.import_module(os.path.basename(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))) + ".nodes")
@@ -70,6 +72,7 @@ def main():
     ap.add_argument("--steps", type=int, default=2)
     ap.add_argument("--pinned-gb", type=float, default=0.0)
     ap.add_argument("--save")
+    ap.add_argument("--lora")
     a = ap.parse_args()
     kind, path, w, h, frames, steps = a.kind, a.path, a.w, a.h, a.frames, a.steps
     ram("start")
@@ -77,6 +80,9 @@ def main():
     model = comfy.sd.load_diffusion_model(path)
     print(f"load_diffusion_model: {time.perf_counter() - t0:.1f}s, patcher={type(model).__name__}")
     ram("after load")
+    if a.lora:
+        model, _ = comfy.sd.load_lora_for_models(model, None, comfy.utils.load_torch_file(a.lora, safe_load=True), 1.0, 0)
+        print(f"lora: {len(model.patches)} patched keys")
     dm = model.model.diffusion_model
     backed, total = file_slice_coverage(dm.blocks)
     print(f"block 0 tensor bytes file-backed (_comfy_tensor_file_slice): {backed / 2**20:.1f} / {total / 2**20:.1f} MB")

@@ -41,8 +41,13 @@ _DM_RING_CACHE: "weakref.WeakKeyDictionary[nn.Module, dict[str, StrataRingModule
 def _discover_or_attach_rings(
     dm: nn.Module,
     device: torch.device,
+    max_pinned_ram_gb: float = 0.0,
 ) -> dict[str, StrataRingModuleList]:
-    """Find or pack all qualifying homogeneous DiT ModuleLists on `diffusion_model`."""
+    """Find or pack all qualifying homogeneous DiT ModuleLists on `diffusion_model`.
+
+    With `max_pinned_ram_gb > 0`, blocks beyond that pinned-RAM budget stream from the checkpoint file.
+    The budget applies when a model is first packed.
+    """
     cached = _DM_RING_CACHE.get(dm)
     if cached:
         # Verify rings are still attached on `dm`
@@ -50,6 +55,7 @@ def _discover_or_attach_rings(
             return cached
 
     rings: dict[str, StrataRingModuleList] = {}
+    budget = int(max_pinned_ram_gb * (1024 ** 3)) if max_pinned_ram_gb > 0 else None
     for attr in _CANDIDATE_BLOCK_ATTRS:
         obj = getattr(dm, attr, None)
         if isinstance(obj, StrataRingModuleList):
@@ -59,15 +65,21 @@ def _discover_or_attach_rings(
             spec = inspect_homogeneous_module_list(obj, min_blocks=4, min_total_bytes=128 * 1024 * 1024)
             if spec is None:
                 continue
-            ring = StrataRingModuleList(obj, device=device, enable_timing=True)
+            max_pinned = None if budget is None else budget // spec[1]
+            ring = StrataRingModuleList(obj, device=device, enable_timing=True, max_pinned_blocks=max_pinned)
+            n_disk = len(ring._disk_plans)
+            if budget is not None:
+                budget = max(0, budget - (len(ring) - n_disk) * ring.slab_bytes)
             setattr(dm, attr, ring)
             rings[attr] = ring
             q_tag = " [quantized]" if ring.has_quantized_weights else ""
+            disk_tag = f", {n_disk} streamed from disk" if n_disk else ""
             dma_tag = "PINNED_DMA" if ring.is_pinned_dma else "UNPINNED"
             align_tag = ", 4KB-aligned" if ring.is_page_aligned else ""
             print(
                 f"[StrataRing] Packed {type(dm).__name__}.{attr}{q_tag}: "
-                f"{len(ring)} x {ring.slab_bytes / (1024 ** 2):.1f} MB = {ring.total_gb:.2f} GB pinned RAM "
+                f"{len(ring)} x {ring.slab_bytes / (1024 ** 2):.1f} MB = {ring.total_gb:.2f} GB "
+                f"({(len(ring) - n_disk) * ring.slab_bytes / 1e9:.2f} GB pinned RAM{disk_tag}) "
                 f"[{dma_tag}{align_tag}] "
                 f"(2-slot ring = {2 * ring.slab_bytes / (1024 ** 2):.1f} MB VRAM, packed in {ring.pack_s:.2f}s)",
                 flush=True,
@@ -512,6 +524,21 @@ class StrataRingOffload:
                         "tooltip": "Log per-generation DMA hiding percentage, compute vs transfer time, and VRAM usage.",
                     },
                 ),
+                "max_pinned_ram_gb": (
+                    "FLOAT",
+                    {
+                        "default": 0.0,
+                        "min": 0.0,
+                        "max": 1024.0,
+                        "step": 0.5,
+                        "tooltip": (
+                            "0 pins every block in host RAM. Otherwise pin at most this many GB of blocks and read "
+                            "the rest from the checkpoint file each step (unbuffered NVMe reads). Only hides behind "
+                            "compute when a block computes slower than it reads, e.g. long or high-res video. "
+                            "Applies when the model is first packed."
+                        ),
+                    },
+                ),
             }
         }
 
@@ -533,6 +560,7 @@ class StrataRingOffload:
         vram_headroom_gb: float = 3.5,
         free_vram_after_sampling: bool = True,
         log_stats: bool = True,
+        max_pinned_ram_gb: float = 0.0,
     ) -> tuple[Any]:
         import comfy.model_management as mm
         from comfy.patcher_extension import CallbacksMP
@@ -541,7 +569,7 @@ class StrataRingOffload:
         dm = m.model.diffusion_model
         load_device = m.load_device if getattr(m.load_device, "type", "") == "cuda" else mm.get_torch_device()
 
-        rings = _discover_or_attach_rings(dm, device=load_device)
+        rings = _discover_or_attach_rings(dm, device=load_device, max_pinned_ram_gb=max_pinned_ram_gb)
         ring_attrs = tuple(rings.keys())
 
         # Bit-exact long-context activation VRAM savers (activates only for >16k tokens, 0 overhead otherwise)

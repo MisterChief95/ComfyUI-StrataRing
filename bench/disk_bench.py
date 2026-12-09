@@ -12,7 +12,6 @@ import threading
 import time
 
 import torch
-torch.cuda.set_per_process_memory_fraction(0.35)
 
 k32 = ctypes.WinDLL("kernel32", use_last_error=True)
 k32.CreateFileW.restype = wt.HANDLE

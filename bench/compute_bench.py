@@ -17,7 +17,6 @@ os.chdir(COMFY)
 
 import psutil  # noqa: E402
 import torch  # noqa: E402
-torch.cuda.set_per_process_memory_fraction(0.35)
 
 proc = psutil.Process()
 

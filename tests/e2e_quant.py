@@ -6,6 +6,10 @@ Run stock and strata in separate processes (strata repacks the shared diffusion_
     python tests/e2e_quant.py run sickOllie_krea2_full_int8.safetensors strata
     python tests/e2e_quant.py compare <out_dir>/<stem>_stock.pt <out_dir>/<stem>_strata.pt [<base_ref.pt>]
 Add `--lora NAME.safetensors` to run both modes with a LoRA on the model.
+Expected: Krea2 int8 is bit-exact (0.0). MiniMax H3 int8 drifts slightly because stock DynamicVRAM rounds the F16
+adaln_proj bias to bf16 while the ring casts F16 -> fp32 exactly (with the bias rounded, every block matches 0.0).
+LoRA on quantized weights differs by design: stock requantizes the patched weight to int8, the ring patches a bf16
+dequant on the fly; pass the no-LoRA stock output as <base_ref.pt> to see diff relative to the LoRA effect.
 """
 from __future__ import annotations
 

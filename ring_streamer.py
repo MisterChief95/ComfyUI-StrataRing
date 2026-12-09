@@ -28,6 +28,7 @@ from __future__ import annotations
 import dataclasses
 import gc
 import time
+import weakref
 from dataclasses import dataclass
 from typing import Any, Callable, Iterator, Optional
 
@@ -106,6 +107,16 @@ def _pack_entry_into_slab(slab: torch.Tensor, raw: torch.Tensor, e: _SlabEntry) 
     for tf in e.quant.tensor_fields:
         src_t = getattr(raw._params, tf.field_name)
         slab[tf.offset : tf.offset + tf.nbytes].view(tf.dtype).view(tf.shape).copy_(src_t.detach().cpu())
+
+
+def _alloc_pinned_slab(nbytes: int) -> torch.Tensor:
+    # pin_memory=True goes through torch's caching host allocator, which rounds every block up to a
+    # power of two (a 370 MB slab costs 512 MB) and never returns freed blocks. Register exact-size RAM instead.
+    slab = torch.empty(nbytes, dtype=torch.uint8)
+    if torch.cuda.cudart().cudaHostRegister(slab.data_ptr(), nbytes, 0) != torch.cuda.cudart().cudaError.success:
+        raise RuntimeError(f"cudaHostRegister failed for a {nbytes / 2 ** 20:.0f} MB slab")
+    weakref.finalize(slab, torch.cuda.cudart().cudaHostUnregister, slab.data_ptr())
+    return slab
 
 
 def _get_parent_and_leaf(module: nn.Module, qualname: str) -> tuple[nn.Module, str]:
@@ -373,7 +384,7 @@ class StrataRingModuleList(nn.Module):
             blk = orig_blocks[i]
             p_map = dict(blk.named_parameters())
             b_map = dict(blk.named_buffers())
-            slab = torch.empty(self.slab_bytes, dtype=torch.uint8, pin_memory=True)
+            slab = _alloc_pinned_slab(self.slab_bytes)
             for e in self._entries:
                 src = p_map[e.name].data if e.is_param else b_map[e.name]
                 _pack_entry_into_slab(slab, src, e)

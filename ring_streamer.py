@@ -409,6 +409,10 @@ class StrataRingModuleList(nn.Module):
         #    into BF16/FP16 adaln_proj under DynamicVRAM) auto-cast cleanly.
         _AIMDO_TRANSIENT_ATTRS = (
             "_v",
+            "_v_weight",
+            "_v_bias",
+            "_v_signature",
+            "_v_relayout",
             "_v_block",
             "_v_block_faulted",
             "_pin_state",

@@ -3,7 +3,7 @@ Strata packing, then sample with random conditioning in pure_ring_min_vram and p
 
 Usage: python bench/compute_bench.py krea2 <model> <width> <height> [--steps N]
        python bench/compute_bench.py h3 <model> <width> <height> --frames F [--steps N]
-Options: --pinned-gb G (Strata max_pinned_ram_gb, 0 = pin all), --save out.pt (final latent, for parity),
+Options: --pinned-gb G (enable disk_streaming with this max_pinned_ram_gb, 0 = all from disk), --save out.pt (final latent, for parity),
          --lora path.safetensors (strength 1.0)
 """
 import argparse
@@ -70,7 +70,7 @@ def main():
     ap.add_argument("h", type=int)
     ap.add_argument("--frames", type=int, default=73)
     ap.add_argument("--steps", type=int, default=2)
-    ap.add_argument("--pinned-gb", type=float, default=0.0)
+    ap.add_argument("--pinned-gb", type=float)
     ap.add_argument("--save")
     ap.add_argument("--lora")
     a = ap.parse_args()
@@ -99,7 +99,8 @@ def main():
         latent, _ = h3n._empty_av_latent(w, h, frames)
     negative = [[torch.zeros_like(ctx), {}]]
 
-    m = strata.StrataRingOffload().apply(model, "pure_ring_min_vram", 0.0, 3.5, False, True, a.pinned_gb)[0]
+    m = strata.StrataRingOffload().apply(model, "pure_ring_min_vram", 0.0, 3.5, False, True,
+                                         a.pinned_gb is not None, a.pinned_gb or 0.0)[0]
     ram("after strata pack")
     gc.collect()
 

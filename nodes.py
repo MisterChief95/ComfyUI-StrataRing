@@ -41,11 +41,11 @@ _DM_RING_CACHE: "weakref.WeakKeyDictionary[nn.Module, dict[str, StrataRingModule
 def _discover_or_attach_rings(
     dm: nn.Module,
     device: torch.device,
-    max_pinned_ram_gb: float = 0.0,
+    max_pinned_ram_gb: Optional[float] = None,
 ) -> dict[str, StrataRingModuleList]:
     """Find or pack all qualifying homogeneous DiT ModuleLists on `diffusion_model`.
 
-    With `max_pinned_ram_gb > 0`, blocks beyond that pinned-RAM budget stream from the checkpoint file.
+    With `max_pinned_ram_gb` set, blocks beyond that pinned-RAM budget stream from the checkpoint file.
     The budget applies when a model is first packed.
     """
     cached = _DM_RING_CACHE.get(dm)
@@ -55,7 +55,7 @@ def _discover_or_attach_rings(
             return cached
 
     rings: dict[str, StrataRingModuleList] = {}
-    budget = int(max_pinned_ram_gb * (1024 ** 3)) if max_pinned_ram_gb > 0 else None
+    budget = None if max_pinned_ram_gb is None else int(max_pinned_ram_gb * (1024 ** 3))
     for attr in _CANDIDATE_BLOCK_ATTRS:
         obj = getattr(dm, attr, None)
         if isinstance(obj, StrataRingModuleList):
@@ -527,6 +527,18 @@ class StrataRingOffload:
                         "tooltip": "Log per-generation DMA hiding percentage, compute vs transfer time, and VRAM usage.",
                     },
                 ),
+                "disk_streaming": (
+                    "BOOLEAN",
+                    {
+                        "default": False,
+                        "tooltip": (
+                            "Read blocks beyond max_pinned_ram_gb from the checkpoint file each step (unbuffered NVMe "
+                            "reads) instead of pinning the whole model in host RAM. Only hides behind compute when a "
+                            "block computes slower than it reads, e.g. long or high-res video. Applies when the model "
+                            "is first packed."
+                        ),
+                    },
+                ),
                 "max_pinned_ram_gb": (
                     "FLOAT",
                     {
@@ -535,10 +547,8 @@ class StrataRingOffload:
                         "max": 1024.0,
                         "step": 0.5,
                         "tooltip": (
-                            "0 pins every block in host RAM. Otherwise pin at most this many GB of blocks and read "
-                            "the rest from the checkpoint file each step (unbuffered NVMe reads). Only hides behind "
-                            "compute when a block computes slower than it reads, e.g. long or high-res video. "
-                            "Applies when the model is first packed."
+                            "With disk_streaming on: pin at most this many GB of blocks in host RAM and stream the "
+                            "rest from disk. 0 streams every block from disk."
                         ),
                     },
                 ),
@@ -563,6 +573,7 @@ class StrataRingOffload:
         vram_headroom_gb: float = 3.5,
         free_vram_after_sampling: bool = True,
         log_stats: bool = True,
+        disk_streaming: bool = False,
         max_pinned_ram_gb: float = 0.0,
     ) -> tuple[Any]:
         import comfy.model_management as mm
@@ -572,7 +583,7 @@ class StrataRingOffload:
         dm = m.model.diffusion_model
         load_device = m.load_device if getattr(m.load_device, "type", "") == "cuda" else mm.get_torch_device()
 
-        rings = _discover_or_attach_rings(dm, device=load_device, max_pinned_ram_gb=max_pinned_ram_gb)
+        rings = _discover_or_attach_rings(dm, device=load_device, max_pinned_ram_gb=max_pinned_ram_gb if disk_streaming else None)
         ring_attrs = tuple(rings.keys())
 
         # Bit-exact long-context activation VRAM savers (activates only for >16k tokens, 0 overhead otherwise)

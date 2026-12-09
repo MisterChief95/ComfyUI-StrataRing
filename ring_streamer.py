@@ -25,8 +25,12 @@ Key architectural properties:
 """
 from __future__ import annotations
 
+import ctypes
 import dataclasses
 import gc
+import os
+import queue
+import threading
 import time
 import weakref
 from dataclasses import dataclass
@@ -34,6 +38,49 @@ from typing import Any, Callable, Iterator, Optional
 
 import torch
 import torch.nn as nn
+
+_IO_ALIGN = 4096
+# Tensors at least this large are read from disk for disk-tier blocks; smaller ones stay in pinned RAM.
+_DISK_MIN_PART_BYTES = 1 << 20
+
+if os.name == "nt":
+    import ctypes.wintypes as _wt
+
+    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _k32.ReOpenFile.restype = _wt.HANDLE
+    _k32.ReOpenFile.argtypes = [_wt.HANDLE, _wt.DWORD, _wt.DWORD, _wt.DWORD]
+    _k32.ReadFile.argtypes = [_wt.HANDLE, ctypes.c_void_p, _wt.DWORD, ctypes.POINTER(_wt.DWORD), ctypes.c_void_p]
+    _k32.CloseHandle.argtypes = [_wt.HANDLE]
+
+    class _OVERLAPPED(ctypes.Structure):
+        _fields_ = [("Internal", ctypes.c_size_t), ("InternalHigh", ctypes.c_size_t),
+                    ("Offset", _wt.DWORD), ("OffsetHigh", _wt.DWORD), ("hEvent", _wt.HANDLE)]
+
+    def _open_unbuffered(file_ref: int) -> int:
+        # GENERIC_READ, share read|write|delete, FILE_FLAG_NO_BUFFERING: bypass the OS file cache
+        h = _k32.ReOpenFile(file_ref, 0x80000000, 7, 0x20000000)
+        if not h or h == _wt.HANDLE(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        return h
+
+    def _close_unbuffered(h: int) -> None:
+        _k32.CloseHandle(h)
+
+    def _pread(h: int, ptr: int, offset: int, nbytes: int) -> int:
+        ov = _OVERLAPPED(0, 0, offset & 0xFFFFFFFF, offset >> 32, None)
+        got = _wt.DWORD(0)
+        if not _k32.ReadFile(h, ptr, nbytes, ctypes.byref(got), ctypes.byref(ov)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return got.value
+else:
+    def _open_unbuffered(file_ref: int) -> int:
+        return os.open(f"/proc/self/fd/{file_ref}", os.O_RDONLY | os.O_DIRECT)
+
+    def _close_unbuffered(h: int) -> None:
+        os.close(h)
+
+    def _pread(h: int, ptr: int, offset: int, nbytes: int) -> int:
+        return os.preadv(h, [(ctypes.c_ubyte * nbytes).from_address(ptr)], offset)
 
 
 @dataclass(frozen=True)
@@ -99,14 +146,85 @@ def _materialize_entry_view(slab: torch.Tensor, e: _SlabEntry) -> torch.Tensor:
     return q.qt_cls(qdata, q.layout_cls, q.params_cls(**p_kwargs))
 
 
-def _pack_entry_into_slab(slab: torch.Tensor, raw: torch.Tensor, e: _SlabEntry) -> None:
+def _slab_parts(raw: torch.Tensor, e: _SlabEntry) -> list[tuple[int, int, torch.Tensor]]:
+    """`(slab_offset, nbytes, source)` for every plain tensor that entry `e` packs into a slab."""
     if e.quant is None:
-        slab[e.offset : e.offset + e.nbytes].view(e.dtype).view(e.shape).copy_(raw.detach().cpu())
-        return
-    slab[e.offset : e.offset + e.nbytes].view(e.dtype).view(e.shape).copy_(raw._qdata.detach().cpu())
-    for tf in e.quant.tensor_fields:
-        src_t = getattr(raw._params, tf.field_name)
-        slab[tf.offset : tf.offset + tf.nbytes].view(tf.dtype).view(tf.shape).copy_(src_t.detach().cpu())
+        return [(e.offset, e.nbytes, raw)]
+    return [(e.offset, e.nbytes, raw._qdata)] + [
+        (tf.offset, tf.nbytes, getattr(raw._params, tf.field_name)) for tf in e.quant.tensor_fields
+    ]
+
+
+def _pack_entry_into_slab(slab: torch.Tensor, raw: torch.Tensor, e: _SlabEntry) -> None:
+    for off, nbytes, src in _slab_parts(raw, e):
+        slab[off : off + nbytes].view(src.dtype).view(src.shape).copy_(src.detach().cpu())
+
+
+def _file_slice(t: torch.Tensor) -> Any:
+    """ComfyUI's mmap loader tags each tensor storage with its (file handle, offset, size) in the checkpoint."""
+    fs = getattr(t.untyped_storage(), "_comfy_tensor_file_slice", None)
+    if fs is None or t.storage_offset() != 0 or not t.is_contiguous() or t.numel() * t.element_size() != fs.size:
+        return None
+    return fs
+
+
+@dataclass
+class _DiskPlan:
+    """How to rebuild one block's slab from the checkpoint file: aligned file runs read into a
+    staging buffer, then per-tensor copies (staging -> slab) plus small tensors kept in pinned RAM."""
+
+    runs: list[tuple[int, int, int]]  # (aligned file offset, aligned nbytes, staging offset)
+    parts: list[tuple[int, int, int]]  # (staging offset, slab offset, nbytes)
+    side: Optional[torch.Tensor]  # pinned RAM for parts that are small or not file-backed
+    side_parts: list[tuple[int, int, int]]  # (side offset, slab offset, nbytes)
+
+
+def _build_disk_plan(raws: list[tuple[torch.Tensor, _SlabEntry]]) -> Optional[tuple[_DiskPlan, int]]:
+    """Plan a disk-tier block; returns `(plan, file_ref)` or None if nothing large is file-backed."""
+    file_ref = None
+    disk: list[tuple[int, int, int]] = []  # (file offset, slab offset, nbytes)
+    small: list[tuple[int, int, torch.Tensor]] = []
+    for raw, e in raws:
+        for off, nbytes, src in _slab_parts(raw, e):
+            fs = _file_slice(src) if nbytes >= _DISK_MIN_PART_BYTES else None
+            if fs is not None and file_ref in (None, fs.file_ref):
+                file_ref = fs.file_ref
+                disk.append((fs.offset, off, nbytes))
+            else:
+                small.append((off, nbytes, src))
+    if not disk:
+        return None
+
+    disk.sort()
+    spans: list[list[int]] = []
+    for f_off, _, nbytes in disk:
+        if spans and f_off <= spans[-1][1]:
+            spans[-1][1] = max(spans[-1][1], f_off + nbytes)
+        else:
+            spans.append([f_off, f_off + nbytes])
+    runs = []
+    staged = 0
+    for a, b in spans:
+        a0 = a & ~(_IO_ALIGN - 1)
+        b0 = (b + _IO_ALIGN - 1) & ~(_IO_ALIGN - 1)
+        runs.append((a0, b0 - a0, staged))
+        staged += b0 - a0
+    parts = []
+    for f_off, slab_off, nbytes in disk:
+        a0, _, s_off = next(r for r in reversed(runs) if r[0] <= f_off)
+        parts.append((s_off + f_off - a0, slab_off, nbytes))
+
+    side = None
+    side_parts = []
+    if small:
+        side_bytes = sum((n + 255) & ~255 for _, n, _ in small)
+        side = _alloc_pinned_slab(side_bytes)
+        pos = 0
+        for slab_off, nbytes, src in small:
+            side[pos : pos + nbytes].view(src.dtype).view(src.shape).copy_(src.detach().cpu())
+            side_parts.append((pos, slab_off, nbytes))
+            pos += (nbytes + 255) & ~255
+    return _DiskPlan(runs, parts, side, side_parts), file_ref
 
 
 def _alloc_pinned_slab(nbytes: int) -> torch.Tensor:
@@ -346,7 +464,10 @@ class StrataRingModuleList(nn.Module):
         orig_blocks: nn.ModuleList,
         device: str | torch.device = "cuda",
         enable_timing: bool = True,
+        max_pinned_blocks: Optional[int] = None,
     ):
+        """`max_pinned_blocks`: pin at most this many (interleaved) blocks in host RAM and stream the
+        rest from their checkpoint file on every step. None pins all blocks."""
         super().__init__()
         spec = inspect_homogeneous_module_list(orig_blocks, min_blocks=2, min_total_bytes=0)
         if spec is None:
@@ -378,17 +499,31 @@ class StrataRingModuleList(nn.Module):
             pass
 
         t0 = time.perf_counter()
-        self._host_slabs: list[torch.Tensor] = []
+        self._host_slabs: list[Optional[torch.Tensor]] = []
         self._slot_templates: list[nn.Module] = []
+        self._disk_plans: dict[int, _DiskPlan] = {}
+        # Disk-tier blocks keep their original (mmap-backed, not resident) tensors for state_dict()
+        self._disk_src: dict[int, dict[str, torch.Tensor]] = {}
+        disk_file_ref = None
+        pinned_idx = set(range(self._n_layers))
+        if max_pinned_blocks is not None:
+            pinned_idx = _compute_interleaved_resident_indices(self._n_layers, max_pinned_blocks)
         for i in range(self._n_layers):
             blk = orig_blocks[i]
             p_map = dict(blk.named_parameters())
             b_map = dict(blk.named_buffers())
-            slab = _alloc_pinned_slab(self.slab_bytes)
-            for e in self._entries:
-                src = p_map[e.name].data if e.is_param else b_map[e.name]
-                _pack_entry_into_slab(slab, src, e)
-                del src
+            raws = [(p_map[e.name].data if e.is_param else b_map[e.name], e) for e in self._entries]
+            built = None if i in pinned_idx else _build_disk_plan(raws)
+            if built is not None and disk_file_ref in (None, built[1]):
+                disk_file_ref = built[1]
+                self._disk_plans[i] = built[0]
+                self._disk_src[i] = {e.name: raw for raw, e in raws}
+                slab = None
+            else:
+                slab = _alloc_pinned_slab(self.slab_bytes)
+            for raw, e in raws:
+                if slab is not None:
+                    _pack_entry_into_slab(slab, raw, e)
                 # Free original CPU weight immediately to keep host RAM strictly ~1x
                 parent, leaf = _get_parent_and_leaf(blk, e.name)
                 empty = torch.empty(0, dtype=e.dtype)
@@ -407,9 +542,22 @@ class StrataRingModuleList(nn.Module):
                 gc.collect()
                 if _libc_trim is not None:
                     _libc_trim(0)
+        # Disk tier: one unbuffered handle and two pinned staging buffers filled by an I/O thread
+        self._disk_handle: Optional[int] = None
+        self._staging: list[torch.Tensor] = []
+        self._disk_order: list[int] = []
+        self._reader: Optional[threading.Thread] = None
+        if self._disk_plans:
+            self._disk_handle = _open_unbuffered(disk_file_ref)
+            staging_bytes = max(sum(r[1] for r in p.runs) for p in self._disk_plans.values())
+            self._staging = [_alloc_pinned_slab(staging_bytes) for _ in range(2)]
+            assert all(s.data_ptr() % _IO_ALIGN == 0 for s in self._staging)
         self.pack_s: float = time.perf_counter() - t0
-        self.is_pinned_dma: bool = bool(self._host_slabs and self._host_slabs[0].is_pinned())
-        self.is_page_aligned: bool = bool(self._host_slabs and (self._host_slabs[0].data_ptr() % 4096 == 0))
+        first_pinned = next((s for s in self._host_slabs if s is not None), None)
+        if first_pinned is None:
+            first_pinned = self._staging[0]
+        self.is_pinned_dma: bool = first_pinned.is_pinned()
+        self.is_page_aligned: bool = first_pinned.data_ptr() % 4096 == 0
         if _libc_trim is not None:
             _libc_trim(0)
 
@@ -509,7 +657,7 @@ class StrataRingModuleList(nn.Module):
         for i, slab in enumerate(self._host_slabs):
             p_idx = f"{prefix}{i}."
             for e in self._entries:
-                destination[p_idx + e.name] = _materialize_entry_view(slab, e)
+                destination[p_idx + e.name] = self._disk_src[i][e.name] if slab is None else _materialize_entry_view(slab, e)
 
     @property
     def num_resident_blocks(self) -> int:
@@ -603,6 +751,10 @@ class StrataRingModuleList(nn.Module):
             safe_budget = min(budget_bytes, max_safe_spare)
             target_resident = min(self._n_layers, int(safe_budget // self.slab_bytes))
 
+        # Disk-tier blocks are never VRAM-resident: residents come from the pinned RAM tier
+        ram_tier = [i for i in range(self._n_layers) if i not in self._disk_plans]
+        target_resident = min(target_resident, len(ram_tier))
+
         # Fast path: already allocated with identical resident count
         if self._gpu_ready and len(self._resident_indices) == target_resident:
             return target_resident
@@ -611,7 +763,7 @@ class StrataRingModuleList(nn.Module):
         if self._gpu_ready:
             self.release_gpu()
 
-        self._resident_indices = _compute_interleaved_resident_indices(self._n_layers, target_resident)
+        self._resident_indices = {ram_tier[j] for j in _compute_interleaved_resident_indices(len(ram_tier), target_resident)}
         self._stream_order = [i for i in range(self._n_layers) if i not in self._resident_indices]
         self._stream_pos = {idx: k for k, idx in enumerate(self._stream_order)}
 
@@ -642,6 +794,8 @@ class StrataRingModuleList(nn.Module):
         self._initialized_events = False
         self._resident_patched_fingerprint = None
         self._gpu_ready = True
+        self._disk_order = [i for i in self._stream_order if i in self._disk_plans]
+        self._start_reader(0)
 
         # Re-apply active patches to freshly allocated resident slabs if any
         if self._layer_patch_fns:
@@ -653,6 +807,7 @@ class StrataRingModuleList(nn.Module):
         """Free all GPU VRAM slabs while keeping pinned host slabs warm in CPU RAM."""
         if not self._gpu_ready:
             return
+        self._stop_reader()
         try:
             torch.cuda.synchronize(self._device)
         except Exception:
@@ -683,6 +838,12 @@ class StrataRingModuleList(nn.Module):
         """Free both GPU VRAM slabs and pinned host slabs."""
         self.release_gpu()
         self._host_slabs = []
+        self._disk_plans.clear()
+        self._disk_src.clear()
+        self._staging = []
+        if self._disk_handle is not None:
+            _close_unbuffered(self._disk_handle)
+            self._disk_handle = None
         self._layer_patch_fns.clear()
         self._quant_layer_patch_fns.clear()
         self._active_patch_fingerprint = None
@@ -763,14 +924,94 @@ class StrataRingModuleList(nn.Module):
                 ds = torch.cuda.Event(enable_timing=True)
                 de = torch.cuda.Event(enable_timing=True)
                 ds.record(self._dma_stream)
-                self._dev_slabs[slot].copy_(self._host_slabs[layer_idx], non_blocking=True)
+                self._copy_block_to(self._dev_slabs[slot], layer_idx)
                 de.record(self._dma_stream)
                 self._dma_events.append((ds, de))
             else:
-                self._dev_slabs[slot].copy_(self._host_slabs[layer_idx], non_blocking=True)
+                self._copy_block_to(self._dev_slabs[slot], layer_idx)
             self._dma_done[slot].record(self._dma_stream)
         self._slot_loaded_idx[slot] = layer_idx
         self._slot_patched[slot] = False
+
+    def _copy_block_to(self, dst: torch.Tensor, layer_idx: int) -> None:
+        """Enqueue block `layer_idx` -> `dst` on the current (DMA) stream."""
+        host = self._host_slabs[layer_idx]
+        if host is not None:
+            dst.copy_(host, non_blocking=True)
+            return
+        plan = self._disk_plans[layer_idx]
+        k = self._take_staged(layer_idx)
+        staging = self._staging[k]
+        for s_off, d_off, n in plan.parts:
+            dst[d_off : d_off + n].copy_(staging[s_off : s_off + n], non_blocking=True)
+        for s_off, d_off, n in plan.side_parts:
+            dst[d_off : d_off + n].copy_(plan.side[s_off : s_off + n], non_blocking=True)
+        # The reader may refill staging k only after these copies have run
+        freed = torch.cuda.Event()
+        freed.record()
+        self._free[k].put(freed)
+
+    def _read_block(self, idx: int, staging: torch.Tensor) -> None:
+        base = staging.data_ptr()
+        for f_off, nbytes, s_off in self._disk_plans[idx].runs:
+            got = _pread(self._disk_handle, base + s_off, f_off, nbytes)
+            # Only the sector-rounded tail of the last run may lie past EOF
+            if got <= nbytes - _IO_ALIGN:
+                raise OSError(f"short read of block {idx}: {got} of {nbytes} bytes at offset {f_off}")
+
+    def _reader_loop(self, pos: int, free: list, staged: queue.SimpleQueue, stop: threading.Event) -> None:
+        k = 0
+        try:
+            while True:
+                ev = free[k].get()
+                if ev is None or stop.is_set():
+                    return
+                ev.synchronize()
+                idx = self._disk_order[pos]
+                self._read_block(idx, self._staging[k])
+                staged.put((k, idx))
+                k ^= 1
+                pos = (pos + 1) % len(self._disk_order)
+        except BaseException as exc:
+            staged.put((k, exc))
+
+    def _start_reader(self, pos: int) -> None:
+        """Read disk-tier blocks in stream order, from `_disk_order[pos]`, two blocks ahead of their H2D copies."""
+        if not self._disk_order:
+            return
+        self._free = [queue.SimpleQueue() for _ in self._staging]
+        for q in self._free:
+            q.put(torch.cuda.Event())
+        self._staged: queue.SimpleQueue = queue.SimpleQueue()
+        self._reader_stop = threading.Event()
+        self._reader = threading.Thread(
+            target=self._reader_loop, args=(pos, self._free, self._staged, self._reader_stop), daemon=True
+        )
+        self._reader.start()
+
+    def _stop_reader(self) -> None:
+        if self._reader is None:
+            return
+        self._reader_stop.set()
+        for q in self._free:
+            q.put(None)
+        self._reader.join()
+        self._reader = None
+        if self._dma_stream is not None:
+            self._dma_stream.synchronize()
+
+    def _take_staged(self, idx: int) -> int:
+        k, got = self._staged.get()
+        if got != idx:
+            if isinstance(got, BaseException):
+                raise got
+            # Out-of-order request (e.g. new patches invalidated a prefetched slot): restart reads at idx
+            self._stop_reader()
+            self._start_reader(self._disk_order.index(idx))
+            k, got = self._staged.get()
+            if isinstance(got, BaseException):
+                raise got
+        return k
 
     def _apply_slot_patches(self, slot: int, layer_idx: int) -> None:
         if self._slot_patched[slot]:
@@ -836,11 +1077,12 @@ class StrataRingModuleList(nn.Module):
         # Wait for current block DMA to finish before patching/computing
         compute_stream.wait_event(self._dma_done[cur])
 
-        # Cross-step lookahead prefetch into the OTHER slot (`nxt != cur` always holds!)
+        out = self._exec_streamed(cur, idx, args, kwargs)
+
+        # Cross-step lookahead prefetch into the OTHER slot (`nxt != cur` always holds!). Enqueued after
+        # launching this block's compute so a host-side wait for a disk read overlaps the GPU work.
         next_idx = self._stream_order[(k + 1) % m]
         self._enqueue_prefetch(nxt, next_idx)
-
-        out = self._exec_streamed(cur, idx, args, kwargs)
 
         # Advance start slot after last streamed block so odd M finds stream_order[0] already prefetched!
         if k == m - 1:

@@ -395,6 +395,74 @@ def test_aimdo_c_pointer_not_duplicated() -> None:
     print("PASS: test_aimdo_c_pointer_not_duplicated (0 double-frees, comfy_cast_weights=True, PINNED_DMA verified)")
 
 
+def test_disk_tier_parity() -> None:
+    """Blocks streamed from a file with unbuffered reads must match the reference bit-for-bit."""
+    import os
+    import tempfile
+    import types
+
+    torch.manual_seed(7)
+    device = torch.device("cuda")
+    dim = 1024  # fc1/fc2 weights are 4 MB, above the disk-streaming threshold
+    x = torch.randn(2, 16, dim, device=device, dtype=torch.bfloat16)
+    for n_layers in (5, 6):
+        ref_blocks = nn.ModuleList([_ToyBlock(dim).to(torch.bfloat16) for _ in range(n_layers)])
+        with torch.inference_mode():
+            y_ref = _run_reference(copy.deepcopy(ref_blocks).to(device), x, steps=3)
+
+        for max_pinned in (0, 2):
+            # Write every tensor in reverse order at sector-misaligned offsets, like a real checkpoint
+            blocks = copy.deepcopy(ref_blocks)
+            tensors = [t for blk in blocks for t in list(blk.parameters()) + list(blk.buffers())]
+            fd, path = tempfile.mkstemp(suffix=".bin")
+            offsets = []
+            with os.fdopen(fd, "wb") as f:
+                for t in reversed(tensors):
+                    f.write(b"\0" * 112)
+                    offsets.append(f.tell())
+                    f.write(t.detach().contiguous().view(torch.uint8).numpy().tobytes())
+                f.write(b"\0" * 4096)
+            f = open(path, "rb")
+            if os.name == "nt":
+                import msvcrt
+                file_ref = msvcrt.get_osfhandle(f.fileno())
+            else:
+                file_ref = f.fileno()
+            for t, off in zip(reversed(tensors), offsets):
+                t.data.untyped_storage()._comfy_tensor_file_slice = types.SimpleNamespace(
+                    file_ref=file_ref, offset=off, size=t.numel() * t.element_size()
+                )
+
+            ring = StrataRingModuleList(blocks, device=device, enable_timing=False, max_pinned_blocks=max_pinned)
+            assert len(ring._disk_plans) == n_layers - max_pinned
+            assert f"{n_layers - 1}.fc1.weight" in ring.state_dict()
+            for num_res in (0, 2):
+                cache_gb = (num_res * ring.slab_bytes + 4096) / (1024 ** 3) if num_res else 0.0
+                assert ring.ensure_gpu_ready(device=device, cache_vram_gb=cache_gb) == min(num_res, max_pinned)
+                for _ in range(2):  # second pass reuses the reader's cross-generation lookahead
+                    with torch.inference_mode():
+                        h = x
+                        for _ in range(3):
+                            for blk in ring:
+                                h = blk(h)
+                    diff = (h - y_ref).abs().max().item()
+                    assert diff == 0.0, f"Disk-tier mismatch (N={n_layers}, pinned={max_pinned}, res={num_res}): {diff}"
+                # New patches invalidate prefetched slots -> out-of-order request restarts the reader
+                ring.set_layer_patches("noop", {})
+                with torch.inference_mode():
+                    h = x
+                    for _ in range(3):
+                        for blk in ring:
+                            h = blk(h)
+                assert (h - y_ref).abs().max().item() == 0.0
+                ring.set_layer_patches(None, {})
+                ring.release_gpu()
+            ring.release_all()
+            f.close()
+            os.remove(path)
+    print("PASS: test_disk_tier_parity (all-disk & mixed tiers, VRAM residents, reader restart, exact 0.0 diff)")
+
+
 if __name__ == "__main__":
     t0 = time.perf_counter()
     test_pure_and_hybrid_parity_even_and_odd()
@@ -403,4 +471,5 @@ if __name__ == "__main__":
     test_quantized_tensor_int8_convrot_parity_and_lora()
     test_streamed_large_lora_zero_vram_parity()
     test_aimdo_c_pointer_not_duplicated()
+    test_disk_tier_parity()
     print(f"ALL UNIT TESTS PASSED in {time.perf_counter() - t0:.2f}s")

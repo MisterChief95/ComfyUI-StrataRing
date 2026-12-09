@@ -14,7 +14,7 @@ sys.path.insert(0, str(REPO_ROOT.parent))
 
 from importlib import import_module
 
-ring_mod = import_module("ComfyUI-StrataRing.ring_streamer")
+ring_mod = import_module(f"{REPO_ROOT.name}.ring_streamer")
 StrataRingModuleList = ring_mod.StrataRingModuleList
 
 
@@ -322,7 +322,7 @@ def test_quantized_tensor_int8_convrot_parity_and_lora():
 
 def test_streamed_large_lora_zero_vram_parity() -> None:
     """Verify `stream_from_cpu=True` LoRA op matches GPU-resident LoRA op bit-for-bit with 0 resident VRAM."""
-    nodes_mod = import_module("ComfyUI-StrataRing.nodes")
+    nodes_mod = import_module(f"{REPO_ROOT.name}.nodes")
     torch.manual_seed(777)
     device = torch.device("cuda")
     w_base = torch.randn(512, 256, device=device, dtype=torch.bfloat16)

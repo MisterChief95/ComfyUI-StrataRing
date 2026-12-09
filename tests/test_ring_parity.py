@@ -531,6 +531,31 @@ def test_per_layer_object_patches() -> None:
     print("PASS: test_per_layer_object_patches (blocks.N patches from pre/post-pack refs, 0/2/all resident, exact 0.0 diff)")
 
 
+def test_packs_in_model_dtype() -> None:
+    """Tensors stored in another dtype than the model's (e.g. an fp16 bias in a fp32/bf16 model) are packed in the
+    `{name}_comfy_model_dtype` ComfyUI archives on the module, matching ComfyUI's own weight cast."""
+    torch.manual_seed(9)
+    device = torch.device("cuda")
+    x = torch.randn(4, 256, device=device)
+    ref_blocks = nn.ModuleList([_ToyBlock() for _ in range(5)])
+    for blk in ref_blocks:
+        blk.fc1.bias.data = blk.fc1.bias.data.half().float()
+    with torch.inference_mode():
+        y_ref = _run_reference(copy.deepcopy(ref_blocks).to(device), x, steps=2)
+
+    blocks = copy.deepcopy(ref_blocks)
+    for blk in blocks:
+        blk.fc1.bias = nn.Parameter(blk.fc1.bias.data.half(), requires_grad=False)
+        blk.fc1.bias_comfy_model_dtype = torch.float32
+    ring = StrataRingModuleList(blocks, device=device, enable_timing=False)
+    ring.ensure_gpu_ready(device=device, cache_vram_gb=0.0)
+    with torch.inference_mode():
+        y = _run_reference(ring, x, steps=2)
+    assert torch.equal(y, y_ref), f"model dtype mismatch: {(y - y_ref).abs().max().item()}"
+    ring.release_all()
+    print("PASS: test_packs_in_model_dtype (fp16-stored bias packed as model fp32, exact 0.0 diff)")
+
+
 if __name__ == "__main__":
     t0 = time.perf_counter()
     test_pure_and_hybrid_parity_even_and_odd()
@@ -541,4 +566,5 @@ if __name__ == "__main__":
     test_aimdo_c_pointer_not_duplicated()
     test_disk_tier_parity()
     test_per_layer_object_patches()
+    test_packs_in_model_dtype()
     print(f"ALL UNIT TESTS PASSED in {time.perf_counter() - t0:.2f}s")

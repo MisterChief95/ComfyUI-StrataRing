@@ -150,7 +150,8 @@ def _materialize_entry_view(slab: torch.Tensor, e: _SlabEntry) -> torch.Tensor:
 def _slab_parts(raw: torch.Tensor, e: _SlabEntry) -> list[tuple[int, int, torch.Tensor]]:
     """`(slab_offset, nbytes, source)` for every plain tensor that entry `e` packs into a slab."""
     if e.quant is None:
-        return [(e.offset, e.nbytes, raw)]
+        # Cast to the model dtype like ComfyUI's weight cast does (e.g. an fp16 bias stored in a bf16 model)
+        return [(e.offset, e.nbytes, raw.to(e.dtype))]
     return [(e.offset, e.nbytes, raw._qdata)] + [
         (tf.offset, tf.nbytes, getattr(raw._params, tf.field_name)) for tf in e.quant.tensor_fields
     ]
@@ -281,11 +282,11 @@ def _compute_interleaved_resident_indices(n_layers: int, num_resident: int) -> s
     return indices
 
 
-def _build_entry(name: str, raw: torch.Tensor, is_param: bool, offset: int) -> Optional[tuple[_SlabEntry, int]]:
+def _build_entry(name: str, raw: torch.Tensor, is_param: bool, offset: int, model_dtype: torch.dtype) -> Optional[tuple[_SlabEntry, int]]:
     if type(raw) is torch.Tensor:
         offset = (offset + 255) & ~255
-        nbytes = raw.numel() * raw.element_size()
-        return _SlabEntry(name, raw.shape, raw.dtype, offset, nbytes, is_param, quant=None), offset + nbytes
+        nbytes = raw.numel() * model_dtype.itemsize
+        return _SlabEntry(name, raw.shape, model_dtype, offset, nbytes, is_param, quant=None), offset + nbytes
 
     if _is_quantized_tensor(raw):
         qdata = raw._qdata
@@ -323,7 +324,7 @@ def _build_entry(name: str, raw: torch.Tensor, is_param: bool, offset: int) -> O
 
 def _matches_entry(raw: torch.Tensor, e: _SlabEntry) -> bool:
     if e.quant is None:
-        return type(raw) is torch.Tensor and raw.shape == e.shape and raw.dtype == e.dtype
+        return type(raw) is torch.Tensor and raw.shape == e.shape
     if not _is_quantized_tensor(raw):
         return False
     q = e.quant
@@ -361,7 +362,8 @@ def inspect_homogeneous_module_list(
     entries: list[_SlabEntry] = []
     offset = 0
     for name, p in blocks[0].named_parameters():
-        built = _build_entry(name, p.data, True, offset)
+        parent, leaf = _get_parent_and_leaf(blocks[0], name)
+        built = _build_entry(name, p.data, True, offset, getattr(parent, leaf + "_comfy_model_dtype", p.dtype))
         if built is None:
             return None
         entry, offset = built
@@ -369,7 +371,8 @@ def inspect_homogeneous_module_list(
     for name, b in blocks[0].named_buffers():
         if b is None:
             continue
-        built = _build_entry(name, b, False, offset)
+        parent, leaf = _get_parent_and_leaf(blocks[0], name)
+        built = _build_entry(name, b, False, offset, getattr(parent, leaf + "_comfy_model_dtype", b.dtype))
         if built is None:
             return None
         entry, offset = built

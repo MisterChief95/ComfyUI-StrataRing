@@ -379,13 +379,11 @@ def test_aimdo_c_pointer_not_duplicated() -> None:
 
     ring = StrataRingModuleList(blocks, device="cuda", enable_timing=False)
     assert ring.is_pinned_dma is True
-    assert list(ring.modules()) == [ring], f"Blueprint shell leaked into _modules: {list(ring._modules.keys())}"
+    assert list(ring.modules()) == [ring], f"Layer modules leaked into _modules: {list(ring._modules.keys())}"
     assert list(ring.parameters()) == [], "Parameters leaked into ring.parameters()!"
-    assert not hasattr(ring._slot_templates[0].fc1, "_v")
-    assert not hasattr(ring._blueprint_shell.fc1, "_v")
-    assert not hasattr(ring._blueprint_shell.fc1, "_pin_state")
-    assert ring._slot_templates[0].fc1.comfy_cast_weights is True
-    assert ring._blueprint_shell.fc1.comfy_cast_weights is True
+    for blk in ring._layers:
+        assert not hasattr(blk.fc1, "_v") and not hasattr(blk.fc1, "_pin_state")
+        assert blk.fc1.comfy_cast_weights is True
 
     ring.release_all()
     del ring, blocks
@@ -476,6 +474,63 @@ def test_disk_tier_parity() -> None:
     print("PASS: test_disk_tier_parity (all-disk & mixed tiers, re-tiering, VRAM residents, reader restart, exact 0.0 diff)")
 
 
+def test_per_layer_object_patches() -> None:
+    """ComfyUI-style object patches on `blocks.N.*`, built from module references taken before or after
+    packing (like H3 Optimizations), must run on layer N's own weights in every cache mode."""
+    import torch.nn.functional as F
+
+    torch.manual_seed(5)
+    device = torch.device("cuda")
+    x = torch.randn(4, 256, device=device)
+    ref_blocks = nn.ModuleList([_ToyBlock() for _ in range(5)])
+
+    def make_patches(blk, idx):
+        # Patched forwards read the block's weights at call time, like H3's memory and attention patches
+        fc1 = blk.fc1
+        return {
+            f"{idx}.forward": lambda h: h + blk.fc2(F.gelu(blk.fc1(blk.norm(h)))) * blk.scale + idx,
+            f"{idx}.fc1.forward": lambda h: F.linear(h, fc1.weight, fc1.bias) + 0.5 * idx,
+        }
+
+    def set_attr(obj, key, value):  # comfy.utils.set_attr
+        *path, leaf = key.split(".")
+        for name in path:
+            obj = getattr(obj, name)
+        setattr(obj, leaf, value)
+
+    gpu_ref = copy.deepcopy(ref_blocks).to(device)
+    for i, blk in enumerate(gpu_ref):
+        for key, fn in make_patches(blk, i).items():
+            set_attr(gpu_ref, key, fn)
+    with torch.inference_mode():
+        y_ref = _run_reference(gpu_ref, x, steps=2)
+
+    for order in ("before_pack", "after_pack"):
+        blocks = copy.deepcopy(ref_blocks)
+        patches = {} if order == "after_pack" else {k: v for i, b in enumerate(blocks) for k, v in make_patches(b, i).items()}
+        ring = StrataRingModuleList(blocks, device=device, enable_timing=False)
+        if order == "after_pack":
+            patches = {k: v for i, b in enumerate(ring) for k, v in make_patches(b, i).items()}
+        for key, fn in patches.items():
+            set_attr(ring, key, fn)
+        for num_res in (0, 2, 5):
+            cache_gb = (num_res * ring.slab_bytes + 4096) / (1024 ** 3) if num_res else 0.0
+            ring.ensure_gpu_ready(device=device, cache_vram_gb=cache_gb)
+            with torch.inference_mode():
+                h = x
+                for _ in range(2):
+                    for blk in ring:
+                        h = blk(h)
+            diff = (h - y_ref).abs().max().item()
+            assert diff == 0.0, f"Object patch mismatch ({order}, resident={num_res}): {diff}"
+            ring.release_gpu()
+        # At rest each layer shows its own real weights (H3 inspects formats before sampling)
+        assert torch.equal(ring._layers[3].fc1.weight, ref_blocks[3].fc1.weight)
+        assert ring[3].fc1 is ring._layers[3].fc1
+        ring.release_all()
+    print("PASS: test_per_layer_object_patches (blocks.N patches from pre/post-pack refs, 0/2/all resident, exact 0.0 diff)")
+
+
 if __name__ == "__main__":
     t0 = time.perf_counter()
     test_pure_and_hybrid_parity_even_and_odd()
@@ -485,4 +540,5 @@ if __name__ == "__main__":
     test_streamed_large_lora_zero_vram_parity()
     test_aimdo_c_pointer_not_duplicated()
     test_disk_tier_parity()
+    test_per_layer_object_patches()
     print(f"ALL UNIT TESTS PASSED in {time.perf_counter() - t0:.2f}s")

@@ -248,27 +248,14 @@ def _get_parent_and_leaf(module: nn.Module, qualname: str) -> tuple[nn.Module, s
     return parent, parts[-1]
 
 
-def _set_nested_tensor(
-    module: nn.Module,
-    qualname: str,
-    new_tensor: torch.Tensor,
-    is_param: bool,
-) -> None:
-    parent, leaf = _get_parent_and_leaf(module, qualname)
-    if is_param:
-        old = getattr(parent, leaf)
-        if isinstance(old, nn.Parameter) and type(old.data) is torch.Tensor and type(new_tensor) is torch.Tensor:
-            if old.requires_grad:
-                old.requires_grad_(False)
-            old.data = new_tensor
-        else:
-            p = nn.Parameter(new_tensor, requires_grad=False)
-            if type(new_tensor) is not torch.Tensor:
-                # QuantizedTensor detach (inside nn.Parameter) clones _params; keep the scales aliased to the slab
-                p._params = new_tensor._params
-            setattr(parent, leaf, p)
-    else:
-        parent._buffers[leaf] = new_tensor
+def _as_binding(t: torch.Tensor, is_param: bool) -> torch.Tensor:
+    if not is_param:
+        return t
+    p = nn.Parameter(t, requires_grad=False)
+    if type(t) is not torch.Tensor:
+        # QuantizedTensor detach (inside nn.Parameter) clones _params; keep the scales aliased to the slab
+        p._params = t._params
+    return p
 
 
 def _compute_interleaved_resident_indices(n_layers: int, num_resident: int) -> set[int]:
@@ -447,10 +434,7 @@ class _RingBlockCallable:
     def __getattr__(self, name: str) -> Any:
         ring = object.__getattribute__(self, "_ring")
         idx = object.__getattribute__(self, "_idx")
-        res_blk = ring._resident_blocks.get(idx)
-        if res_blk is not None:
-            return getattr(res_blk, name)
-        return getattr(ring._slot_templates[0], name)
+        return getattr(ring._layers[idx], name)
 
 
 class StrataRingModuleList(nn.Module):
@@ -489,7 +473,6 @@ class StrataRingModuleList(nn.Module):
         # 1. Pack all N blocks into immutable 256-byte-aligned pinned host slabs,
         #    releasing each original unpinned block IMMEDIATELY after copying so
         #    peak host RAM stays ~1.0x model size instead of spiking to 2.0x!
-        import copy as _copy
         import ctypes as _ctypes
 
         _libc_trim = None
@@ -502,7 +485,14 @@ class StrataRingModuleList(nn.Module):
 
         t0 = time.perf_counter()
         self._host_slabs: list[Optional[torch.Tensor]] = []
-        self._slot_templates: list[nn.Module] = []
+        # Every block keeps its own module, kept out of `_modules` so ComfyUI never walks or moves it. Its
+        # tensors are bound to host views at rest and to its GPU slot or resident slab while it runs, so
+        # per-layer object patches (e.g. `blocks.N.forward`) and module references taken before packing
+        # stay valid.
+        self._layers: list[nn.Module] = list(orig_blocks)
+        self._leaves: list[list[tuple[nn.Module, str]]] = [
+            [_get_parent_and_leaf(blk, e.name) for e in self._entries] for blk in self._layers
+        ]
         self._disk_plans: dict[int, _DiskPlan] = {}
         # File-backed blocks keep their original (mmap-backed) tensors so `set_pinned_budget` can move them
         # between tiers, and `state_dict()` can serve disk-tier blocks. Other blocks are always pinned.
@@ -528,10 +518,6 @@ class StrataRingModuleList(nn.Module):
                 else:
                     parent._buffers[leaf] = empty
             self._host_slabs.append(slab)
-            if i < 2:
-                self._slot_templates.append(blk)
-            else:
-                orig_blocks[i] = nn.Identity()
             p_map.clear()
             b_map.clear()
             if self.slab_bytes >= 64 * 1024 * 1024 or (i & 3) == 3:
@@ -552,8 +538,8 @@ class StrataRingModuleList(nn.Module):
             _libc_trim(0)
 
         # 2. Strip any ComfyUI DynamicVRAM (comfy-aimdo) C-pointer handles (_v, _pin_state,
-        #    _pins, _prefetch, _comfy_graph, etc.) from template shells BEFORE deepcopy so
-        #    ModelVBAR/HostBuffer C pointers are NEVER duplicated and double-freed in tcache!
+        #    _pins, _prefetch, _comfy_graph, etc.) from the layer modules so ModelVBAR/HostBuffer
+        #    C pointers are NEVER duplicated and double-freed in tcache!
         #    Also enable `comfy_cast_weights = True` so mixed-precision layers (e.g. FP32 t_emb
         #    into BF16/FP16 adaln_proj under DynamicVRAM) auto-cast cleanly.
         _AIMDO_TRANSIENT_ATTRS = (
@@ -571,8 +557,8 @@ class StrataRingModuleList(nn.Module):
             "weight_lowvram_function",
             "bias_lowvram_function",
         )
-        for tmpl in self._slot_templates:
-            for sub in tmpl.modules():
+        for blk in self._layers:
+            for sub in blk.modules():
                 for a in _AIMDO_TRANSIENT_ATTRS:
                     if hasattr(sub, a):
                         try:
@@ -582,12 +568,7 @@ class StrataRingModuleList(nn.Module):
                 if hasattr(sub, "comfy_cast_weights"):
                     sub.comfy_cast_weights = True
 
-        # Keep a clean 0-byte blueprint shell OUTSIDE PyTorch's `_modules` registry (via
-        # `object.__setattr__`) so host frameworks like ComfyUI DynamicVRAM/aimdo NEVER walk
-        # into it or attach `_v` / `_pin_state` HostBuffer C pointers that deepcopy would duplicate!
-        object.__setattr__(self, "_blueprint_shell", _copy.deepcopy(self._slot_templates[0]))
-
-        # Detach empty original shells from orig_blocks
+        # Detach the layer modules from orig_blocks
         for i in range(self._n_layers - 1, -1, -1):
             del orig_blocks[i]
         gc.collect()
@@ -596,7 +577,7 @@ class StrataRingModuleList(nn.Module):
         self._dev_slabs: list[torch.Tensor] = []
         self._resident_indices: set[int] = set()
         self._resident_slabs: dict[int, torch.Tensor] = {}
-        self._resident_blocks: dict[int, nn.Module] = {}
+        self._slot_bindings: list[list[torch.Tensor]] = []
         self._stream_order: list[int] = list(range(self._n_layers))
         self._stream_pos: dict[int, int] = {i: i for i in range(self._n_layers)}
 
@@ -674,6 +655,13 @@ class StrataRingModuleList(nn.Module):
             first_pinned = self._staging[0]
         self.is_pinned_dma: bool = first_pinned.is_pinned()
         self.is_page_aligned: bool = first_pinned.data_ptr() % 4096 == 0
+        self._bind_host()
+
+    def __getattr__(self, name: str) -> Any:
+        # `blocks.N` resolves to layer N's module, so ComfyUI object patches such as `blocks.N.forward` apply
+        if name.isdigit():
+            return self._layers[int(name)]
+        return super().__getattr__(name)
 
     def _save_to_state_dict(
         self,
@@ -709,21 +697,20 @@ class StrataRingModuleList(nn.Module):
         n_ring_slots = min(2, n_streamed)
         return (n_ring_slots + num_resident) * self.slab_bytes
 
-    def _clone_shell_for_slab(self, slab: torch.Tensor) -> nn.Module:
-        import copy
+    def _slab_binding(self, slab: torch.Tensor) -> list[torch.Tensor]:
+        return [_as_binding(_materialize_entry_view(slab, e), e.is_param) for e in self._entries]
 
-        # Deep-copy 0-byte blueprint shell (zero GPU memory allocation), then bind slab views
-        shell = copy.deepcopy(self._blueprint_shell)
-        for e in self._entries:
-            view = _materialize_entry_view(slab, e)
-            _set_nested_tensor(shell, e.name, view, is_param=e.is_param)
-        return shell
+    def _bind_layer(self, idx: int, binding: list[torch.Tensor]) -> None:
+        for (parent, leaf), e, t in zip(self._leaves[idx], self._entries, binding):
+            (parent._parameters if e.is_param else parent._buffers)[leaf] = t
 
-    def _bind_template(self, slot: int, slab: torch.Tensor) -> None:
-        blk = self._slot_templates[slot]
-        for e in self._entries:
-            view = _materialize_entry_view(slab, e)
-            _set_nested_tensor(blk, e.name, view, is_param=e.is_param)
+    def _bind_host(self) -> None:
+        """Bind every layer to zero-copy CPU views of its weights (pinned slab or checkpoint mmap)."""
+        for i, slab in enumerate(self._host_slabs):
+            if slab is not None:
+                self._bind_layer(i, self._slab_binding(slab))
+            else:
+                self._bind_layer(i, [_as_binding(self._src[i][e.name], e.is_param) for e in self._entries])
 
     def ensure_gpu_ready(
         self,
@@ -807,17 +794,15 @@ class StrataRingModuleList(nn.Module):
             torch.empty(self.slab_bytes, dtype=torch.uint8, device=self._device)
             for _ in range(n_slots)
         ]
-        for slot in range(n_slots):
-            self._bind_template(slot, self._dev_slabs[slot])
+        self._slot_bindings = [self._slab_binding(slab) for slab in self._dev_slabs]
 
         # Allocate and populate interleaved resident GPU slabs
         self._resident_slabs = {}
-        self._resident_blocks = {}
         for idx in sorted(self._resident_indices):
             r_slab = torch.empty(self.slab_bytes, dtype=torch.uint8, device=self._device)
             r_slab.copy_(self._host_slabs[idx], non_blocking=False)
             self._resident_slabs[idx] = r_slab
-            self._resident_blocks[idx] = self._clone_shell_for_slab(r_slab)
+            self._bind_layer(idx, self._slab_binding(r_slab))
 
         self._dma_stream = torch.cuda.Stream(device=self._device)
         self._dma_done = [torch.cuda.Event() for _ in range(max(n_slots, 1))]
@@ -846,12 +831,10 @@ class StrataRingModuleList(nn.Module):
             torch.cuda.synchronize(self._device)
         except Exception:
             pass
-        for blk in self._slot_templates:
-            for e in self._entries:
-                _set_nested_tensor(blk, e.name, torch.empty(0, dtype=e.dtype), is_param=e.is_param)
         self._dev_slabs = []
+        self._slot_bindings = []
         self._resident_slabs.clear()
-        self._resident_blocks.clear()
+        self._bind_host()
         self._resident_indices.clear()
         self._dma_done = []
         self._comp_done = []
@@ -871,6 +854,10 @@ class StrataRingModuleList(nn.Module):
     def release_all(self) -> None:
         """Free both GPU VRAM slabs and pinned host slabs."""
         self.release_gpu()
+        # Layer modules may outlive the ring (object patches, closures): drop their views into host memory
+        empty = [_as_binding(torch.empty(0, dtype=e.dtype), e.is_param) for e in self._entries]
+        for i in range(self._n_layers):
+            self._bind_layer(i, empty)
         self._host_slabs = []
         self._disk_plans.clear()
         self._src.clear()
@@ -1144,7 +1131,7 @@ class StrataRingModuleList(nn.Module):
 
     def _exec_resident(self, idx: int, args: tuple, kwargs: dict) -> Any:
         compute_stream = torch.cuda.current_stream(self._device)
-        blk = self._resident_blocks[idx]
+        blk = self._layers[idx]
         if self._enable_timing:
             cs = torch.cuda.Event(enable_timing=True)
             ce = torch.cuda.Event(enable_timing=True)
@@ -1157,7 +1144,8 @@ class StrataRingModuleList(nn.Module):
 
     def _exec_streamed(self, slot: int, idx: int, args: tuple, kwargs: dict) -> Any:
         compute_stream = torch.cuda.current_stream(self._device)
-        blk = self._slot_templates[slot]
+        blk = self._layers[idx]
+        self._bind_layer(idx, self._slot_bindings[slot])
         if self._enable_timing:
             cs = torch.cuda.Event(enable_timing=True)
             ce = torch.cuda.Event(enable_timing=True)

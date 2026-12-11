@@ -120,6 +120,12 @@ def _run(args: argparse.Namespace) -> None:
 
         def call():
             return {"x": dm(lat.to(device, dtype), t, ctx.to(device, dtype), transformer_options={})}
+    elif name == "Anima":
+        lat = torch.randn(1, dm.in_channels, 1, args.height // 8, args.width // 8, generator=g)
+        ctx = torch.randn(1, 512, dm.blocks[0].cross_attn.k_proj.in_features, generator=g)
+
+        def call():
+            return {"x": dm(lat.to(device, dtype), t, ctx.to(device, dtype), transformer_options={})}
     else:
         raise SystemExit(f"no input recipe for {name}")
     info["malloc_graph"] = comfy.model_prefetch.malloc_graph_enabled(device)

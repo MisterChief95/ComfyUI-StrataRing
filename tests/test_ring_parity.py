@@ -383,8 +383,9 @@ def test_streamed_large_lora_zero_vram_parity() -> None:
     print("PASS: test_streamed_large_lora_zero_vram_parity (0 B resident VRAM, streamed == staged == calculate_weight)")
 
 
-def test_aimdo_c_pointer_not_duplicated() -> None:
-    """Verify DynamicVRAM/aimdo transient handles (_v, _pin_state) are stripped before deepcopy (no double-free)."""
+def test_aimdo_attrs_kept_and_run_attrs() -> None:
+    """ComfyUI's aimdo handles (_v, _pin_state) stay on the blocks (no copies, no double-free), and the ComfyUI cast
+    attrs are overridden only while the ring is GPU-ready, then restored at rest."""
     freed_ptrs: set[int] = set()
     double_frees: list[int] = []
 
@@ -405,21 +406,29 @@ def test_aimdo_c_pointer_not_duplicated() -> None:
         blk.fc1._v = (_FakeAimdoVBAR(1000 + i), 0, 1024)
         blk.fc1._pin_state = {"fake": _FakeAimdoVBAR(2000 + i)}
         blk.fc1.comfy_cast_weights = False
+        blk.fc1.weight_function = ["stock-load-leftover"]
 
     ring = StrataRingModuleList(blocks, device="cuda", enable_timing=False)
     assert ring.is_pinned_dma is True
     assert list(ring.modules()) == [ring], f"Layer modules leaked into _modules: {list(ring._modules.keys())}"
     assert list(ring.parameters()) == [], "Parameters leaked into ring.parameters()!"
     for blk in ring._layers:
-        assert not hasattr(blk.fc1, "_v") and not hasattr(blk.fc1, "_pin_state")
-        assert blk.fc1.comfy_cast_weights is True
+        assert hasattr(blk.fc1, "_v") and hasattr(blk.fc1, "_pin_state")
+        assert blk.fc1.comfy_cast_weights is False
+    ring.ensure_gpu_ready(device="cuda", cache_vram_gb=0.0)
+    ring.ensure_gpu_ready(device="cuda", cache_vram_gb=0.0)  # idempotent: saved values must stay the originals
+    for blk in ring._layers:
+        assert blk.fc1.comfy_cast_weights is True and blk.fc1.weight_function == []
+    ring.release_gpu()
+    for blk in ring._layers:
+        assert blk.fc1.comfy_cast_weights is False and blk.fc1.weight_function == ["stock-load-leftover"]
 
     ring.release_all()
     del ring, blocks
     import gc
     gc.collect()
     assert not double_frees, f"Detected double-free of aimdo C pointers: {double_frees}"
-    print("PASS: test_aimdo_c_pointer_not_duplicated (0 double-frees, comfy_cast_weights=True, PINNED_DMA verified)")
+    print("PASS: test_aimdo_attrs_kept_and_run_attrs (aimdo attrs kept, 0 double-frees, run attrs restored at rest)")
 
 
 def test_disk_tier_parity() -> None:
@@ -709,7 +718,7 @@ def test_disk_reader_error_recovery() -> None:
 
 
 def test_rebind_and_release_disk_buffers() -> None:
-    """Verify `rebind_streamed_to_host()` and `release_disk_buffers()` with lazy rebuilding."""
+    """Verify the at-rest host binding with GPU slabs kept, and `release_disk_buffers()` with lazy rebuilding."""
     import os
 
     torch.manual_seed(17)
@@ -720,7 +729,7 @@ def test_rebind_and_release_disk_buffers() -> None:
     with torch.inference_mode():
         y_ref = _run_reference(copy.deepcopy(ref_blocks).to(device), x, steps=2)
 
-    # 1. Hybrid run with rebind_streamed_to_host() (simulating free_vram_after_sampling=False)
+    # 1. Hybrid run, then at-rest host binding with VRAM kept (free_vram_after_sampling=False)
     blocks, f, path = _make_file_backed_blocks(ref_blocks)
     try:
         ring = StrataRingModuleList(blocks, device=device, enable_timing=False, max_pinned_blocks=None)
@@ -729,13 +738,15 @@ def test_rebind_and_release_disk_buffers() -> None:
         with torch.inference_mode():
             y1 = _run_reference(ring, x, steps=2)
         assert (y1 - y_ref).abs().max().item() == 0.0
-        ring.rebind_streamed_to_host()
-        for idx in ring._stream_order:
+        ring._bind_host()
+        for idx in range(len(ring)):
             assert ring._layers[idx].fc1.weight.device.type == "cpu"
             assert torch.equal(ring._layers[idx].fc1.weight, ref_blocks[idx].fc1.weight)
+        assert len(ring._resident_slabs) == 2
+        # The next run rebinds the kept residents without copying, and stays bit-exact
+        assert ring.ensure_gpu_ready(device=device, cache_vram_gb=cache_gb) == 2
         for idx in ring._resident_indices:
             assert ring._layers[idx].fc1.weight.device.type == "cuda"
-        # Next run still works bit-exact with residents still on GPU
         with torch.inference_mode():
             y2 = _run_reference(ring, x, steps=2)
         assert (y2 - y_ref).abs().max().item() == 0.0
@@ -755,7 +766,7 @@ def test_rebind_and_release_disk_buffers() -> None:
     finally:
         f.close()
         os.remove(path)
-    print("PASS: test_rebind_and_release_disk_buffers (rebind_streamed_to_host, release_disk_buffers, exact 0.0 diff)")
+    print("PASS: test_rebind_and_release_disk_buffers (at-rest host binding, release_disk_buffers, exact 0.0 diff)")
 
 
 def test_hardening() -> None:
@@ -805,7 +816,7 @@ if __name__ == "__main__":
     test_minimax_h3_ltx2_prefetch_queue_pattern()
     test_quantized_tensor_int8_convrot_parity_and_lora()
     test_streamed_large_lora_zero_vram_parity()
-    test_aimdo_c_pointer_not_duplicated()
+    test_aimdo_attrs_kept_and_run_attrs()
     test_disk_tier_parity()
     test_per_layer_object_patches()
     test_packs_in_model_dtype()

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 import time
+import uuid
 import weakref
 from typing import Any, Callable, Optional
 
@@ -36,6 +37,16 @@ _CANDIDATE_BLOCK_ATTRS: tuple[str, ...] = (
 _DM_RING_CACHE: "weakref.WeakKeyDictionary[nn.Module, dict[str, StrataRingModuleList]]" = (
     weakref.WeakKeyDictionary()
 )
+# Ring -> weakref to the patcher that last prepared it. Clones share a ring, so only that patcher may tear it down.
+_RING_OWNERS: "weakref.WeakKeyDictionary[StrataRingModuleList, weakref.ReferenceType]" = weakref.WeakKeyDictionary()
+
+
+def _owns(ring: StrataRingModuleList, patcher: Any) -> bool:
+    ref = _RING_OWNERS.get(ring)
+    if ref is None:
+        return False
+    owner = ref()
+    return owner is None or owner is patcher
 
 
 def _discover_or_attach_rings(
@@ -49,11 +60,12 @@ def _discover_or_attach_rings(
     Already packed rings are re-tiered when the budget changes.
     """
     rings: dict[str, StrataRingModuleList] = {}
+    cached = _DM_RING_CACHE.setdefault(dm, {})
     budget = None if max_pinned_ram_gb is None else int(max_pinned_ram_gb * (1024 ** 3))
     for attr in _CANDIDATE_BLOCK_ATTRS:
         obj = getattr(dm, attr, None)
-        if isinstance(obj, StrataRingModuleList):
-            ring = obj
+        if attr in cached:
+            ring = cached[attr]
             max_pinned = None if budget is None else budget // ring.slab_bytes
             # The tier layout follows from max_pinned_blocks alone; a detach drops disk buffers but keeps it
             prev = ring.max_pinned_blocks
@@ -65,7 +77,7 @@ def _discover_or_attach_rings(
                 continue
             max_pinned = None if budget is None else budget // spec[1]
             ring = StrataRingModuleList(obj, device=device, enable_timing=True, max_pinned_blocks=max_pinned)
-            setattr(dm, attr, ring)
+            cached[attr] = ring
             verb = "Packed"
         else:
             continue
@@ -109,8 +121,6 @@ def _discover_or_attach_rings(
         raise RuntimeError(
             f"[StrataRing] No compatible homogeneous DiT ModuleList found on {type(dm).__name__}."
         )
-
-    _DM_RING_CACHE[dm] = rings
     return rings
 
 
@@ -238,145 +248,51 @@ def _compile_layer_patch_fns(
     return compiled
 
 
-def _install_long_context_activation_savers(dm: nn.Module, chunk_size: int = 16384) -> None:
-    """Install bit-exact long-context activation VRAM savers for large video DiTs (MiniMax H3).
+def _add_refiner_offload_patch(m: Any) -> None:
+    """In pure_ring_min_vram mode, free MiniMax H3's token_refiner VRAM (~1.5 GB) right after
+    `preprocess_text_embeds()`, through an object patch on this patcher only."""
+    import comfy.model_management as mm
 
-    Only activates when `seq_len > chunk_size` (0 overhead for images and short clips):
-    - Chunks token-wise SwiGLU MLP along the sequence dimension (saves 5-7 GB peak VRAM at 768p 15s).
-    - Frees QKV buffer right after SDPA before `out_proj` (saves ~3.3 GB peak overlap at 768p 15s).
-    """
-    if type(dm).__name__ != "MiniMaxH3Model":
-        return
-    try:
-        from comfy.ldm.minimax import model as h3_model
-        import comfy.model_management as mm
-        from comfy.ldm.modules.attention import AttentionTensorContainer, optimized_attention
-    except Exception:
-        return
-
-    if getattr(h3_model, "_strata_long_ctx_installed", False):
-        return
-
-    orig_mlp_fwd = h3_model.MLP.forward
-    orig_attn_fwd = h3_model.Attention.forward
-
-    def _chunked_mlp_forward(self: Any, x: torch.Tensor) -> torch.Tensor:
-        if x.shape[0] <= chunk_size:
-            return orig_mlp_fwd(self, x)
-        out = torch.empty_like(x)
-        for i in range(0, x.shape[0], chunk_size):
-            j = min(i + chunk_size, x.shape[0])
-            out[i:j] = orig_mlp_fwd(self, x[i:j])
-        return out
-
-    def _lowmem_attn_forward(
-        self: Any,
-        x: torch.Tensor,
-        rope_freqs: Optional[torch.Tensor] = None,
-        transformer_options: dict = {},
-    ) -> torch.Tensor:
-        if x.shape[0] <= chunk_size:
-            return orig_attn_fwd(self, x, rope_freqs=rope_freqs, transformer_options=transformer_options)
-        s = x.shape[0]
-        qkv = self.qkv_proj(x)
-        q, k, v = qkv.split(self.heads * self.head_dim, dim=-1)
-        del qkv
-        v = v.view(s, self.heads, self.head_dim)
-        if rope_freqs is not None:
-            q = q.view(1, s, self.heads, self.head_dim)
-            k = k.view(1, s, self.heads, self.head_dim)
-            qw = mm.cast_to(self.q_norm.weight, device=x.device)
-            kw = mm.cast_to(self.k_norm.weight, device=x.device)
-            rot = rope_freqs.shape[-3] * 2
-            if mm.in_training:
-                q, k = h3_model.comfy.quant_ops.ck.rms_rope_split_half(
-                    q, k, rope_freqs, qw, kw, epsilon=self.q_norm.eps, rot_dim=rot
-                )
-            else:
-                h3_model.comfy.quant_ops.ck.rms_rope_split_half_(
-                    q, k, rope_freqs, qw, kw, epsilon=self.q_norm.eps, rot_dim=rot
-                )
-            q = q[0]
-            k = k[0]
-        else:
-            q = self.q_norm(q.view(s, self.heads, self.head_dim))
-            k = self.k_norm(k.view(s, self.heads, self.head_dim))
-
-        qt = AttentionTensorContainer(q.transpose(0, 1).unsqueeze(0))
-        kt = AttentionTensorContainer(k.transpose(0, 1).unsqueeze(0))
-        vt = AttentionTensorContainer(v.transpose(0, 1).unsqueeze(0))
-        del q, k, v
-        out = optimized_attention(
-            qt, kt, vt, self.heads, mask=None, skip_reshape=True, transformer_options=transformer_options
-        )
-        del qt, kt, vt
-        out = out.squeeze(0)
-        res = self.out_proj(out)
-        del out
-        return res
-
-    h3_model.MLP.forward = _chunked_mlp_forward
-    h3_model.Attention.forward = _lowmem_attn_forward
-    h3_model._strata_long_ctx_installed = True
-    print(
-        f"[StrataRing] Enabled bit-exact long-context activation savers for MiniMaxH3Model "
-        f"(chunked SwiGLU MLP + early QKV free when seq_len > {chunk_size})",
-        flush=True,
-    )
-
-
-def _install_post_text_refiner_offload(dm: nn.Module, patcher_ref: "weakref.ReferenceType[Any]") -> None:
-    """In pure_ring_min_vram mode, ask ComfyUI's ModelPatcher to release auxiliary GPU weights
-    (e.g. MiniMax H3's 1.54 GB token_refiner) cleanly right after `preprocess_text_embeds()`."""
+    dm = m.model.diffusion_model
     if not hasattr(dm, "token_refiner") or not hasattr(dm, "preprocess_text_embeds"):
         return
-    if getattr(dm, "_strata_refiner_offload_installed", False):
-        dm._strata_active_patcher_ref = patcher_ref
-        return
-
-    orig_pte = dm.preprocess_text_embeds
-    dm._strata_active_patcher_ref = patcher_ref
+    orig_pte = m.get_model_object("diffusion_model.preprocess_text_embeds")
+    model_ref = weakref.ref(m.model)
+    refiner_bytes = mm.module_size(dm.token_refiner)
 
     def _pte_and_partially_unload(*args: Any, **kwargs: Any) -> Any:
         out = orig_pte(*args, **kwargs)
-        p_ref = getattr(dm, "_strata_active_patcher_ref", None)
-        patcher = p_ref() if p_ref is not None else None
-        if patcher is not None and getattr(patcher, "model_options", {}).get("_strata_min_vram_mode"):
-            try:
-                freed = patcher.partially_unload(patcher.offload_device, 2 * (1024 ** 3))
-                if freed and freed > 0:
-                    torch.cuda.empty_cache()
-                    print(
-                        f"[StrataRing] Released auxiliary pre-loop weights ({freed / (1024 ** 2):.0f} MB VRAM) "
-                        f"after preprocess_text_embeds",
-                        flush=True,
-                    )
-            except Exception:
-                pass
+        model = model_ref()
+        patcher = model.current_patcher if model is not None else None
+        if patcher is not None:
+            freed = patcher.partially_unload(patcher.offload_device, refiner_bytes)
+            if freed > 0:
+                mm.soft_empty_cache()
+                print(
+                    f"[StrataRing] Released auxiliary pre-loop weights ({freed / (1024 ** 2):.0f} MB VRAM) "
+                    f"after preprocess_text_embeds",
+                    flush=True,
+                )
         return out
 
-    dm.preprocess_text_embeds = _pte_and_partially_unload
-    dm._strata_refiner_offload_installed = True
+    m.add_object_patch("diffusion_model.preprocess_text_embeds", _pte_and_partially_unload)
 
 
-def _extract_ring_patches(
-    model_patcher: Any,
-    ring_attrs: tuple[str, ...],
-) -> dict[str, list]:
-    """Pop any weight patches targeting streamed blocks from `model_patcher.patches`.
+def _take_ring_patches(patcher: Any, ring_attrs: tuple[str, ...]) -> None:
+    """Move weight patches targeting streamed blocks from `patcher.patches` into its model_options.
 
-    Preserves patches targeting non-streamed head/tail layers in `model_patcher.patches`
-    so ComfyUI patches them normally onto GPU.
+    Patches on non-streamed head/tail layers stay in `patcher.patches`, so ComfyUI applies them normally.
+    The patcher's weights then differ from its parent's, so both patch ids change.
     """
-    extracted: dict[str, list] = {}
-    patches = getattr(model_patcher, "patches", None)
-    if not patches:
-        return extracted
     prefixes = tuple(f"diffusion_model.{a}." for a in ring_attrs)
-    for key in list(patches.keys()):
-        if key.startswith(prefixes):
-            extracted[key] = patches.pop(key)
-    return extracted
+    saved = dict(patcher.model_options.get("_strata_ring_patches") or {})
+    taken = [k for k in patcher.patches if k.startswith(prefixes)]
+    for k in taken:
+        saved[k] = saved.get(k, []) + patcher.patches.pop(k)
+    if taken or "_strata_ring_fingerprint" not in patcher.model_options:
+        patcher.model_options["_strata_ring_patches"] = saved
+        patcher.model_options["_strata_ring_fingerprint"] = uuid.uuid4()
+        patcher.patches_uuid = uuid.uuid4()
 
 
 class StrataRingOffload:
@@ -490,46 +406,40 @@ class StrataRingOffload:
         dm = m.model.diffusion_model
         load_device = m.load_device if getattr(m.load_device, "type", "") == "cuda" else mm.get_torch_device()
 
+        if dm not in _DM_RING_CACHE:
+            # Pack from unpatched weights: unload any clone that holds block weights on the GPU or patched in place
+            mm.unload_model_and_clones(m)
         if m.is_dynamic():
-            # Packing hides the block layers from ComfyUI and strips their pin records: release ComfyUI's RAM pins
-            # first, or a model that already ran without StrataRing crashes on its next unload
+            # The ring streams the blocks itself: release RAM pins a stock run left on them
             m.partially_unload_ram(1e32)
         rings = _discover_or_attach_rings(dm, device=load_device, max_pinned_ram_gb=max_pinned_ram_gb if disk_streaming else None)
         ring_attrs = tuple(rings.keys())
+        # Swap the block lists for this patcher only; ComfyUI restores the originals for other clones
+        for attr, ring in rings.items():
+            m.add_object_patch(f"diffusion_model.{attr}", ring)
 
-        # Bit-exact long-context activation VRAM savers (activates only for >16k tokens, 0 overhead otherwise)
-        _install_long_context_activation_savers(dm)
-        m.model_options["_strata_min_vram_mode"] = (vram_cache_mode == "pure_ring_min_vram")
-        _install_post_text_refiner_offload(dm, weakref.ref(m))
+        if vram_cache_mode == "pure_ring_min_vram":
+            _add_refiner_offload_patch(m)
 
-        # Extract any LoRA / weight patches targeting streamed blocks from this clone
-        saved_patches = dict(m.model_options.get("_strata_ring_patches") or {})
-        newly_extracted = _extract_ring_patches(m, ring_attrs)
-        for k, plist in newly_extracted.items():
-            saved_patches[k] = list(saved_patches.get(k, [])) + list(plist)
-        m.model_options["_strata_ring_patches"] = saved_patches
+        # Block patches (LoRAs) move from ComfyUI's weight patches to the ring, per patcher
+        _take_ring_patches(m, ring_attrs)
 
-        # Tell ComfyUI's VRAM manager the true compact GPU size (head/tail + 2 ring slabs per ring)
-        ring_min_vram = sum(2 * r.slab_bytes for r in rings.values())
-        m.size = mm.module_size(m.model) + ring_min_vram
-        # Ensure mixed-precision head/tail layers (e.g. FP32 `self.first` in Krea 2 BF16 under aimdo/DynamicVRAM)
+        if not m.is_dynamic():
+            # Tell ComfyUI's VRAM manager the true compact GPU size (head/tail + 2 ring slabs per ring). DynamicVRAM
+            # sizes its per-model buffers from this, and doesn't need it for free-memory decisions.
+            m.size = mm.module_size(m.model) - sum(r.total_bytes - 2 * r.slab_bytes for r in rings.values())
+        # Ensure mixed-precision head/tail layers (e.g. FP32 `self.first` in Krea 2 BF16)
         # always auto-cast to the activation dtype cleanly when full-loaded on GPU.
         m.force_cast_weights = True
 
-        # Per-clone runtime state stored in closure
-        state: dict[str, Any] = {
-            "t_start": 0.0,
-            "patch_uuid": (m.patches_uuid, len(saved_patches)),
-        }
+        t_start = [0.0]
 
         def _prepare_rings(patcher: Any, device: Optional[torch.device] = None) -> None:
             dev = device if (device is not None and device.type == "cuda") else load_device
             # Also catch any LoRA attached downstream of StrataRingOffload
-            late_patches = _extract_ring_patches(patcher, ring_attrs)
-            if late_patches:
-                for k, plist in late_patches.items():
-                    saved_patches[k] = list(saved_patches.get(k, [])) + list(plist)
-                state["patch_uuid"] = (patcher.patches_uuid, len(saved_patches))
+            _take_ring_patches(patcher, ring_attrs)
+            saved_patches = patcher.model_options["_strata_ring_patches"]
+            fingerprint = patcher.model_options["_strata_ring_fingerprint"]
 
             # Split VRAM budget across rings if a dual-stream model has >1 ModuleList
             n_rings = len(rings)
@@ -541,6 +451,7 @@ class StrataRingOffload:
                 per_ring_cache = -1.0  # auto_hybrid
 
             for attr, ring in rings.items():
+                _RING_OWNERS[ring] = weakref.ref(patcher)
                 # In auto_hybrid with >1 ring, reserve space for the other rings' 2 slabs too
                 extra_other_rings_gb = sum(
                     2 * other.slab_bytes for a2, other in rings.items() if a2 != attr and not other._gpu_ready
@@ -551,29 +462,29 @@ class StrataRingOffload:
                     vram_headroom_gb=float(vram_headroom_gb) + extra_other_rings_gb,
                     enable_timing=bool(log_stats),
                 )
-                if ring._active_patch_fingerprint != state["patch_uuid"] or ring._resident_patched_fingerprint != state["patch_uuid"]:
+                if ring._active_patch_fingerprint != fingerprint or ring._resident_patched_fingerprint != fingerprint:
                     max_lora_mb = 512.0
                     compiled = (
                         _compile_layer_patch_fns(attr, ring, saved_patches, dev, max_gpu_lora_mb=max_lora_mb)
                         if saved_patches
                         else {}
                     )
-                    ring.set_layer_patches(state["patch_uuid"], compiled)
+                    ring.set_layer_patches(fingerprint, compiled)
 
         def _on_load(patcher: Any, device_to: Any, *args: Any, **kwargs: Any) -> None:
             dev = device_to if isinstance(device_to, torch.device) and device_to.type == "cuda" else load_device
             _prepare_rings(patcher, device=dev)
 
         def _on_pre_run(patcher: Any) -> None:
-            if hasattr(dm, "_strata_refiner_offload_installed"):
-                dm._strata_active_patcher_ref = weakref.ref(patcher)
             _prepare_rings(patcher)
             for ring in rings.values():
                 ring.reset_stats()
-            state["t_start"] = time.perf_counter()
+            t_start[0] = time.perf_counter()
 
         def _on_cleanup(patcher: Any) -> None:
-            wall_s = time.perf_counter() - state["t_start"] if state["t_start"] > 0 else 0.0
+            if not any(_owns(ring, patcher) for ring in rings.values()):
+                return
+            wall_s = time.perf_counter() - t_start[0] if t_start[0] > 0 else 0.0
             if log_stats and wall_s > 0.0:
                 for attr, ring in rings.items():
                     if ring._step_count > 0:
@@ -587,25 +498,22 @@ class StrataRingOffload:
                             f"hidden={st.get('hidden_dma_pct', 100.0):.1f}%",
                             flush=True,
                         )
-            state["t_start"] = 0.0
-            if free_vram_after_sampling:
-                for ring in rings.values():
+            t_start[0] = 0.0
+            for ring in rings.values():
+                if free_vram_after_sampling:
                     ring.set_layer_patches(None, {})
                     ring.release_gpu()
-            else:
-                for ring in rings.values():
-                    ring.rebind_streamed_to_host()
+                else:
+                    # Keep the VRAM slabs, but leave the blocks on their unpatched host weights for anything else
+                    ring._bind_host()
 
         def _on_detach(patcher: Any, unpatch_all: bool = True) -> None:
-            logger.debug(
-                "[StrataRing] _on_detach(unpatch_all=%s) on %s (%d rings)",
-                unpatch_all,
-                type(dm).__name__,
-                len(rings),
-            )
             for ring in rings.values():
+                if not _owns(ring, patcher):
+                    continue
                 ring.set_layer_patches(None, {})
                 ring.release_disk_buffers()
+                del _RING_OWNERS[ring]
 
         # Replace any prior StrataRing callbacks cleanly on this clone
         for cb_type in (

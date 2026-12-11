@@ -453,6 +453,17 @@ def _finalize_ring(
             (parent._parameters if e.is_param else parent._buffers)[leaf] = t
 
 
+# Set on every block submodule that has them while the ring runs, restored at rest. The ring binds weights on the
+# GPU itself, so ComfyUI must cast them as given and apply no load-time weight functions a stock load left behind.
+_RUN_ATTRS: tuple[tuple[str, Any], ...] = (
+    ("comfy_cast_weights", True),
+    ("comfy_force_cast_weights", False),
+    ("weight_function", None),
+    ("bias_function", None),
+)
+_MISSING = object()
+
+
 class StrataRingModuleList(nn.Module):
     """Drop-in replacement for a DiT's homogeneous `nn.ModuleList`.
 
@@ -509,6 +520,8 @@ class StrataRingModuleList(nn.Module):
         self._leaves: list[list[tuple[nn.Module, str]]] = [
             [_get_parent_and_leaf(blk, e.name) for e in self._entries] for blk in self._layers
         ]
+        # ComfyUI per-module attrs overridden while the ring runs (see `_apply_run_attrs`)
+        self._saved_run_attrs: Optional[list[tuple[nn.Module, str, Any]]] = None
         self._disk_plans: dict[int, _DiskPlan] = {}
         # File-backed blocks keep their original (mmap-backed) tensors so `set_pinned_budget` can move them
         # between tiers, and `state_dict()` can serve disk-tier blocks. Other blocks are always pinned.
@@ -566,46 +579,11 @@ class StrataRingModuleList(nn.Module):
         if _libc_trim is not None:
             _libc_trim(0)
 
-        # 2. Strip any ComfyUI DynamicVRAM (comfy-aimdo) C-pointer handles (_v, _pin_state,
-        #    _pins, _prefetch, _comfy_graph, etc.) from the layer modules so ModelVBAR/HostBuffer
-        #    C pointers are NEVER duplicated and double-freed in tcache!
-        #    Also enable `comfy_cast_weights = True` so mixed-precision layers (e.g. FP32 t_emb
-        #    into BF16/FP16 adaln_proj under DynamicVRAM) auto-cast cleanly.
-        _AIMDO_TRANSIENT_ATTRS = (
-            "_v",
-            "_v_weight",
-            "_v_bias",
-            "_v_signature",
-            "_v_relayout",
-            "_v_block",
-            "_v_block_faulted",
-            "_pin_state",
-            "_pins",
-            "_prefetch",
-            "_comfy_graph",
-            "weight_lowvram_function",
-            "bias_lowvram_function",
-        )
-        for blk in self._layers:
-            for sub in blk.modules():
-                for a in _AIMDO_TRANSIENT_ATTRS:
-                    if hasattr(sub, a):
-                        try:
-                            delattr(sub, a)
-                        except Exception:
-                            pass
-                if hasattr(sub, "comfy_cast_weights"):
-                    sub.comfy_cast_weights = True
-
-        # Detach the layer modules from orig_blocks
-        for i in range(self._n_layers - 1, -1, -1):
-            del orig_blocks[i]
-        gc.collect()
-
         # 3. GPU arena state (allocated lazily by `ensure_gpu_ready()`)
         self._dev_slabs: list[torch.Tensor] = []
         self._resident_indices: set[int] = set()
         self._resident_slabs: dict[int, torch.Tensor] = {}
+        self._resident_bindings: dict[int, list[torch.Tensor]] = {}
         self._slot_bindings: list[list[torch.Tensor]] = []
         self._stream_order: list[int] = list(range(self._n_layers))
         self._stream_pos: dict[int, int] = {i: i for i in range(self._n_layers)}
@@ -747,23 +725,35 @@ class StrataRingModuleList(nn.Module):
             (parent._parameters if e.is_param else parent._buffers)[leaf] = t
 
     def _bind_host_layer(self, idx: int) -> None:
-        slab = self._host_slabs[idx]
-        if slab is not None:
-            self._bind_layer(idx, self._slab_binding(slab))
-        else:
+        # Prefer the original checkpoint tensors, so a stock load of these blocks (bypassed node, another
+        # branch) sees exactly the loader's weights, file tags included
+        if idx in self._src:
             self._bind_layer(idx, [_as_binding(self._src[idx][e.name], e.is_param) for e in self._entries])
+        else:
+            self._bind_layer(idx, self._slab_binding(self._host_slabs[idx]))
 
     def _bind_host(self) -> None:
-        """Bind every layer to zero-copy CPU views of its weights (pinned slab or checkpoint mmap)."""
+        """Bind every layer to its unpatched CPU weights and restore ComfyUI's module attrs (the at-rest state)."""
         for i in range(self._n_layers):
             self._bind_host_layer(i)
+        if self._saved_run_attrs is not None:
+            for sub, name, value in self._saved_run_attrs:
+                if value is _MISSING:
+                    sub.__dict__.pop(name, None)
+                else:
+                    setattr(sub, name, value)
+            self._saved_run_attrs = None
 
-    def rebind_streamed_to_host(self) -> None:
-        """Rebind streamed layers back to their own host weights while keeping GPU slabs and residents intact."""
-        if not self._gpu_ready:
+    def _apply_run_attrs(self) -> None:
+        if self._saved_run_attrs is not None:
             return
-        for idx in self._stream_order:
-            self._bind_host_layer(idx)
+        self._saved_run_attrs = []
+        for blk in self._layers:
+            for sub in blk.modules():
+                for name, value in _RUN_ATTRS:
+                    if hasattr(sub, name):
+                        self._saved_run_attrs.append((sub, name, sub.__dict__.get(name, _MISSING)))
+                        setattr(sub, name, [] if value is None else value)
 
     def ensure_gpu_ready(
         self,
@@ -833,6 +823,9 @@ class StrataRingModuleList(nn.Module):
 
         # Fast path: already allocated with identical resident count
         if self._gpu_ready and len(self._resident_indices) == target_resident:
+            for idx, binding in self._resident_bindings.items():
+                self._bind_layer(idx, binding)
+            self._apply_run_attrs()
             if self._disk_order and self._reader is None:
                 self._start_reader(0)
             return target_resident
@@ -859,7 +852,9 @@ class StrataRingModuleList(nn.Module):
             r_slab = torch.empty(self.slab_bytes, dtype=torch.uint8, device=self._device)
             r_slab.copy_(self._host_slabs[idx], non_blocking=False)
             self._resident_slabs[idx] = r_slab
-            self._bind_layer(idx, self._slab_binding(r_slab))
+            self._resident_bindings[idx] = self._slab_binding(r_slab)
+            self._bind_layer(idx, self._resident_bindings[idx])
+        self._apply_run_attrs()
 
         self._dma_stream = torch.cuda.Stream(device=self._device)
         self._dma_done = [torch.cuda.Event() for _ in range(max(n_slots, 1))]
@@ -891,6 +886,7 @@ class StrataRingModuleList(nn.Module):
         self._dev_slabs = []
         self._slot_bindings = []
         self._resident_slabs.clear()
+        self._resident_bindings.clear()
         self._bind_host()
         self._resident_indices.clear()
         self._dma_done = []
@@ -968,13 +964,12 @@ class StrataRingModuleList(nn.Module):
         if not self._resident_slabs:
             self._resident_patched_fingerprint = self._active_patch_fingerprint
             return
-        with torch.inference_mode():
-            for idx, r_slab in self._resident_slabs.items():
-                r_slab.copy_(self._host_slabs[idx], non_blocking=False)
-                patch_list = self._layer_patch_fns.get(idx)
-                if patch_list:
-                    for entry, fn in patch_list:
-                        fn(_materialize_entry_view(r_slab, entry))
+        for idx, r_slab in self._resident_slabs.items():
+            r_slab.copy_(self._host_slabs[idx], non_blocking=False)
+            patch_list = self._layer_patch_fns.get(idx)
+            if patch_list:
+                for entry, fn in patch_list:
+                    fn(_materialize_entry_view(r_slab, entry))
         self._resident_patched_fingerprint = self._active_patch_fingerprint
 
     def reset_stats(self) -> None:
@@ -1116,9 +1111,8 @@ class StrataRingModuleList(nn.Module):
         if not patch_list:
             return
         slab = self._dev_slabs[slot]
-        with torch.inference_mode():
-            for entry, fn in patch_list:
-                fn(_materialize_entry_view(slab, entry))
+        for entry, fn in patch_list:
+            fn(_materialize_entry_view(slab, entry))
 
     def __getitem__(self, idx: int | slice) -> _RingBlockCallable | list[_RingBlockCallable]:
         """Return lazy block proxy (or slice of proxies) with zero premature DMA."""

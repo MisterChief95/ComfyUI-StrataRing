@@ -97,6 +97,8 @@ Insert **`StrataRing Offload (Zero-Stall BF16)`** (`model_patches/memory`) **aft
 | `manual_cache_gb` | `0.0` | Extra VRAM budget (GB) for interleaved resident blocks when `vram_cache_mode = manual_gb`. |
 | `vram_headroom_gb` | `2.5` | VRAM kept free for activations, attention, and VAE in `auto_hybrid` mode. |
 | `free_vram_after_sampling` | `True` | Frees GPU ring slabs immediately after `KSampler` finishes so VAE decode gets maximum VRAM. Pinned host slabs remain warm in CPU RAM (`0.00 s` repack on the next prompt). |
+| `disk_streaming` | `True` | Reads blocks beyond `max_pinned_ram_gb` from the checkpoint file each step through ComfyUI's `comfy-aimdo` reader instead of pinning the whole model in RAM. Needs DynamicVRAM (ComfyUI's default); without it every block is pinned. |
+| `max_pinned_ram_gb` | `0.0` | With `disk_streaming` on, pins up to this many GB of interleaved blocks in RAM and streams the rest. Raise it for short or low-res jobs where a block computes faster than it reads. |
 | `log_stats` | `True` | Prints a 1-line summary (`hidden_dma_pct`, compute vs DMA ms, resident blocks, ring VRAM) after sampling. |
 
 ### Supported Model Families
@@ -116,8 +118,8 @@ Automatically discovers any homogeneous DiT `ModuleList` using **plain BF16/FP16
 
 ## Requirements & Notes
 
-- **System RAM:** At least `model_size + 6 GB` free RAM to hold pinned host slabs (e.g. 32 GB RAM for 12–24 GB models; 48–64 GB RAM recommended for 26 GB Krea 2 BF16).
-- **Zero-dependency core:** [`ring_streamer.py`](ring_streamer.py) has zero ComfyUI imports and can be reused directly in standalone PyTorch scripts.
+- **System RAM:** With `disk_streaming` (default) pinned RAM is `max_pinned_ram_gb` plus two staging blocks; the OS file cache may also hold the checkpoint, which Windows frees under pressure. With `disk_streaming` off, allow `model_size + 6 GB` free RAM for pinned host slabs.
+- **Core:** [`ring_streamer.py`](ring_streamer.py) has no `comfy` imports; its disk tier uses `comfy-aimdo` and ComfyUI's checkpoint file tags.
 
 ## Credits & Inspiration
 

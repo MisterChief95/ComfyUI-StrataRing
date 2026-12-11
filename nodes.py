@@ -438,11 +438,11 @@ class StrataRingOffload:
                 "disk_streaming": (
                     "BOOLEAN",
                     {
-                        "default": False,
+                        "default": True,
                         "tooltip": (
-                            "Read blocks beyond max_pinned_ram_gb from the checkpoint file each step (unbuffered NVMe "
-                            "reads) instead of pinning the whole model in host RAM. Only hides behind compute when a "
-                            "block computes slower than it reads, e.g. long or high-res video."
+                            "Read blocks beyond max_pinned_ram_gb from the checkpoint file each step (through ComfyUI's "
+                            "comfy-aimdo reader) instead of pinning the whole model in host RAM. Hides behind compute "
+                            "when a block computes slower than it reads, e.g. long or high-res video. Needs DynamicVRAM."
                         ),
                     },
                 ),
@@ -480,7 +480,7 @@ class StrataRingOffload:
         vram_headroom_gb: float = 3.5,
         free_vram_after_sampling: bool = True,
         log_stats: bool = True,
-        disk_streaming: bool = False,
+        disk_streaming: bool = True,
         max_pinned_ram_gb: float = 0.0,
     ) -> tuple[Any]:
         import comfy.model_management as mm

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -14,6 +15,12 @@ sys.path.insert(0, str(REPO_ROOT.parent))
 sys.path.insert(0, str(REPO_ROOT.parent.parent))  # ComfyUI root, for comfy.lora
 
 from importlib import import_module
+
+import comfy_aimdo.control
+
+if torch.cuda.is_available():  # aimdo host buffers need a CUDA context and initialized devices, as in ComfyUI
+    torch.zeros(1, device="cuda")
+    assert comfy_aimdo.control.init() and comfy_aimdo.control.init_devices([(torch.cuda.current_device(), 0)])
 
 ring_mod = import_module(f"{REPO_ROOT.name}.ring_streamer")
 StrataRingModuleList = ring_mod.StrataRingModuleList
@@ -450,7 +457,7 @@ def test_disk_tier_parity() -> None:
                 file_ref = f.fileno()
             for t, off in zip(reversed(tensors), offsets):
                 t.data.untyped_storage()._comfy_tensor_file_slice = types.SimpleNamespace(
-                    file_ref=file_ref, offset=off, size=t.numel() * t.element_size()
+                    file_ref=file_ref, lock=threading.Lock(), offset=off, size=t.numel() * t.element_size()
                 )
 
             ring = StrataRingModuleList(blocks, device=device, enable_timing=False, max_pinned_blocks=max_pinned)
@@ -603,14 +610,14 @@ def _make_file_backed_blocks(ref_blocks: nn.ModuleList):
         file_ref = f.fileno()
     for t, off in zip(reversed(tensors), offsets):
         t.data.untyped_storage()._comfy_tensor_file_slice = types.SimpleNamespace(
-            file_ref=file_ref, offset=off, size=t.numel() * t.element_size()
+            file_ref=file_ref, lock=threading.Lock(), offset=off, size=t.numel() * t.element_size()
         )
     return blocks, f, path
 
 
 def test_finalizer_cleans_handle_reader_and_layers() -> None:
     """Dropping a disk-streaming ring without calling release_gpu/release_all must GC cleanly,
-    stop its reader thread, close the unbuffered file handle, unbind layer views, and fail dead proxies clearly."""
+    stop its reader thread, unbind layer views, and fail dead proxies clearly."""
     import gc
     import os
     import weakref
@@ -626,9 +633,7 @@ def test_finalizer_cleans_handle_reader_and_layers() -> None:
         blk0 = ring._layers[0]
         proxy0 = ring[0]
         reader = ring._reader
-        handle = ring._disk_handle
         assert reader is not None and reader.is_alive()
-        assert handle is not None
 
         del ring, blocks
         gc.collect()
@@ -643,18 +648,10 @@ def test_finalizer_cleans_handle_reader_and_layers() -> None:
                 raise AssertionError("Dead proxy should have raised RuntimeError")
             except RuntimeError as exc:
                 assert "StrataRing" in str(exc), f"Unexpected error message: {exc}"
-
-        # Unbuffered handle must be closed
-        probe = torch.empty(4096, dtype=torch.uint8)
-        try:
-            ring_mod._pread(handle, probe.data_ptr(), 0, 4096)
-            raise AssertionError("Expected OSError on closed unbuffered handle")
-        except OSError:
-            pass
     finally:
         f.close()
         os.remove(path)
-    print("PASS: test_finalizer_cleans_handle_reader_and_layers (GC stops reader, closes handle, unbinds layers, dead proxy error)")
+    print("PASS: test_finalizer_cleans_handle_reader_and_layers (GC stops reader, unbinds layers, dead proxy error)")
 
 
 def test_disk_reader_error_recovery() -> None:
@@ -673,18 +670,18 @@ def test_disk_reader_error_recovery() -> None:
     try:
         ring = StrataRingModuleList(blocks, device=device, enable_timing=False, max_pinned_blocks=0)
         ring.ensure_gpu_ready(device=device, cache_vram_gb=0.0)
-        ring._stop_reader()  # restart under patched _pread so the first read deterministically fails
+        ring._stop_reader()  # restart under a patched reader so the first read deterministically fails
 
-        orig_pread = ring_mod._pread
+        orig_read = StrataRingModuleList._read_block_runs
         failed = [False]
 
-        def flaky_pread(h, ptr, off, nbytes):
+        def flaky_read(file, runs, staging):
             if not failed[0]:
                 failed[0] = True
                 raise OSError("simulated transient read failure")
-            return orig_pread(h, ptr, off, nbytes)
+            return orig_read(file, runs, staging)
 
-        ring_mod._pread = flaky_pread
+        StrataRingModuleList._read_block_runs = staticmethod(flaky_read)
         try:
             ring._start_reader(0)
             try:
@@ -694,7 +691,7 @@ def test_disk_reader_error_recovery() -> None:
             except OSError as exc:
                 assert "simulated" in str(exc)
         finally:
-            ring_mod._pread = orig_pread
+            StrataRingModuleList._read_block_runs = staticmethod(orig_read)
 
         assert ring._gpu_ready is True
         assert ring._reader is None, "Reader should be reset after error"
@@ -743,14 +740,14 @@ def test_rebind_and_release_disk_buffers() -> None:
             y2 = _run_reference(ring, x, steps=2)
         assert (y2 - y_ref).abs().max().item() == 0.0
 
-        # 2. release_disk_buffers() on disk-tier ring drops staging/plans/handle and rebuilds lazily
+        # 2. release_disk_buffers() on disk-tier ring drops staging/plans and rebuilds lazily
         ring.set_pinned_budget(0)
-        assert len(ring._disk_plans) == 5 and ring._disk_handle is not None and len(ring._staging) == 2
+        assert len(ring._disk_plans) == 5 and len(ring._staging) == 2
         ring.release_disk_buffers()
         assert ring._host_ready is False
-        assert ring._disk_handle is None and not ring._staging and not ring._disk_plans
+        assert not ring._staging and not ring._disk_plans
         assert ring.ensure_gpu_ready(device=device, cache_vram_gb=0.0) == 0
-        assert ring._host_ready is True and ring._disk_handle is not None and len(ring._disk_plans) == 5
+        assert ring._host_ready is True and len(ring._staging) == 2 and len(ring._disk_plans) == 5
         with torch.inference_mode():
             y4 = _run_reference(ring, x, steps=2)
         assert (y4 - y_ref).abs().max().item() == 0.0
@@ -795,7 +792,7 @@ def test_hardening() -> None:
     e_big = ring_mod._SlabEntry("w", big.shape, big.dtype, 0, big.numel() * big.element_size(), True)
     e_empty = ring_mod._SlabEntry("b", empty_t.shape, empty_t.dtype, e_big.nbytes, 0, False)
     plan, fref = ring_mod._build_disk_plan([(big, e_big), (empty_t, e_empty)])
-    assert fref == 1 and plan.side is None and plan.side_parts == []
+    assert fref.file_ref == 1 and plan.side is None and plan.side_parts == []
 
     ring.release_all()
     print("PASS: test_hardening (bounds/ASCII, clamp, dtype check, 0B side)")

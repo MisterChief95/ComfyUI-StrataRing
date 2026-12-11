@@ -37,51 +37,12 @@ import weakref
 from dataclasses import dataclass
 from typing import Any, Callable, Iterator, Optional
 
+import comfy_aimdo.host_buffer
 import torch
 import torch.nn as nn
 
-_IO_ALIGN = 4096
 # Tensors at least this large are read from disk for disk-tier blocks; smaller ones stay in pinned RAM.
 _DISK_MIN_PART_BYTES = 1 << 20
-
-if os.name == "nt":
-    import ctypes.wintypes as _wt
-
-    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    _k32.ReOpenFile.restype = _wt.HANDLE
-    _k32.ReOpenFile.argtypes = [_wt.HANDLE, _wt.DWORD, _wt.DWORD, _wt.DWORD]
-    _k32.ReadFile.argtypes = [_wt.HANDLE, ctypes.c_void_p, _wt.DWORD, ctypes.POINTER(_wt.DWORD), ctypes.c_void_p]
-    _k32.CloseHandle.argtypes = [_wt.HANDLE]
-
-    class _OVERLAPPED(ctypes.Structure):
-        _fields_ = [("Internal", ctypes.c_size_t), ("InternalHigh", ctypes.c_size_t),
-                    ("Offset", _wt.DWORD), ("OffsetHigh", _wt.DWORD), ("hEvent", _wt.HANDLE)]
-
-    def _open_unbuffered(file_ref: int) -> int:
-        # GENERIC_READ, share read|write|delete, FILE_FLAG_NO_BUFFERING: bypass the OS file cache
-        h = _k32.ReOpenFile(file_ref, 0x80000000, 7, 0x20000000)
-        if not h or h == _wt.HANDLE(-1).value:
-            raise ctypes.WinError(ctypes.get_last_error())
-        return h
-
-    def _close_unbuffered(h: int) -> None:
-        _k32.CloseHandle(h)
-
-    def _pread(h: int, ptr: int, offset: int, nbytes: int) -> int:
-        ov = _OVERLAPPED(0, 0, offset & 0xFFFFFFFF, offset >> 32, None)
-        got = _wt.DWORD(0)
-        if not _k32.ReadFile(h, ptr, nbytes, ctypes.byref(got), ctypes.byref(ov)):
-            raise ctypes.WinError(ctypes.get_last_error())
-        return got.value
-else:
-    def _open_unbuffered(file_ref: int) -> int:
-        return os.open(f"/proc/self/fd/{file_ref}", os.O_RDONLY | os.O_DIRECT)
-
-    def _close_unbuffered(h: int) -> None:
-        os.close(h)
-
-    def _pread(h: int, ptr: int, offset: int, nbytes: int) -> int:
-        return os.preadv(h, [(ctypes.c_ubyte * nbytes).from_address(ptr)], offset)
 
 
 @dataclass(frozen=True)
@@ -172,25 +133,25 @@ def _file_slice(t: torch.Tensor) -> Any:
 
 @dataclass
 class _DiskPlan:
-    """How to rebuild one block's slab from the checkpoint file: aligned file runs read into a
-    staging buffer, then per-tensor copies (staging -> slab) plus small tensors kept in pinned RAM."""
+    """How to rebuild one block's slab from the checkpoint file: file runs read into a staging
+    buffer, then per-tensor copies (staging -> slab) plus small tensors kept in pinned RAM."""
 
-    runs: list[tuple[int, int, int]]  # (aligned file offset, aligned nbytes, staging offset)
+    runs: list[tuple[int, int, int]]  # (file offset, nbytes, staging offset)
     parts: list[tuple[int, int, int]]  # (staging offset, slab offset, nbytes)
     side: Optional[torch.Tensor]  # pinned RAM for parts that are small or not file-backed
     side_parts: list[tuple[int, int, int]]  # (side offset, slab offset, nbytes)
 
 
-def _build_disk_plan(raws: list[tuple[torch.Tensor, _SlabEntry]]) -> Optional[tuple[_DiskPlan, int]]:
-    """Plan a disk-tier block; returns `(plan, file_ref)` or None if nothing large is file-backed."""
-    file_ref = None
+def _build_disk_plan(raws: list[tuple[torch.Tensor, _SlabEntry]]) -> Optional[tuple[_DiskPlan, Any]]:
+    """Plan a disk-tier block; returns `(plan, file slice)` or None if nothing large is file-backed."""
+    file = None
     disk: list[tuple[int, int, int]] = []  # (file offset, slab offset, nbytes)
     small: list[tuple[int, int, torch.Tensor]] = []
     for raw, e in raws:
         for off, nbytes, src in _slab_parts(raw, e):
             fs = _file_slice(src) if nbytes >= _DISK_MIN_PART_BYTES else None
-            if fs is not None and file_ref in (None, fs.file_ref):
-                file_ref = fs.file_ref
+            if fs is not None and (file is None or file.file_ref == fs.file_ref):
+                file = file or fs
                 disk.append((fs.offset, off, nbytes))
             else:
                 small.append((off, nbytes, src))
@@ -207,10 +168,8 @@ def _build_disk_plan(raws: list[tuple[torch.Tensor, _SlabEntry]]) -> Optional[tu
     runs = []
     staged = 0
     for a, b in spans:
-        a0 = a & ~(_IO_ALIGN - 1)
-        b0 = (b + _IO_ALIGN - 1) & ~(_IO_ALIGN - 1)
-        runs.append((a0, b0 - a0, staged))
-        staged += b0 - a0
+        runs.append((a, b - a, staged))
+        staged += b - a
     parts = []
     for f_off, slab_off, nbytes in disk:
         a0, _, s_off = next(r for r in reversed(runs) if r[0] <= f_off)
@@ -229,7 +188,17 @@ def _build_disk_plan(raws: list[tuple[torch.Tensor, _SlabEntry]]) -> Optional[tu
                 side[pos : pos + nbytes].view(src.dtype).view(src.shape).copy_(src.detach().cpu())
                 side_parts.append((pos, slab_off, nbytes))
                 pos += (nbytes + 255) & ~255
-    return _DiskPlan(runs, parts, side, side_parts), file_ref
+    return _DiskPlan(runs, parts, side, side_parts), file
+
+
+def _alloc_staging(nbytes: int) -> torch.Tensor:
+    """Pinned comfy-aimdo host buffer as a uint8 tensor, for `read_file_slice` disk reads."""
+    buf = comfy_aimdo.host_buffer.HostBuffer(nbytes)
+    arr = (ctypes.c_uint8 * nbytes).from_address(buf.get_raw_address())
+    arr.hostbuf = buf  # views of the tensor keep the buffer alive
+    t = torch.frombuffer(arr, dtype=torch.uint8)
+    t.hostbuf = buf
+    return t
 
 
 def _alloc_pinned_slab(nbytes: int) -> torch.Tensor:
@@ -466,10 +435,9 @@ class _RingBlockCallable:
 def _finalize_ring(
     leaves: list[list[tuple[nn.Module, str]]],
     entries: list[_SlabEntry],
-    handle_box: list[Optional[int]],
     reader_ctl: list[Any],
 ) -> None:
-    """Release OS handles, stop any lingering disk-reader thread, and drop layer weight views on GC."""
+    """Stop any lingering disk-reader thread and drop layer weight views on GC."""
     stop, free, thread = reader_ctl[0], reader_ctl[1], reader_ctl[2]
     reader_ctl[0] = reader_ctl[1] = reader_ctl[2] = None
     if stop is not None:
@@ -479,13 +447,6 @@ def _finalize_ring(
             q.put(None)
     if thread is not None and thread.is_alive() and thread is not threading.current_thread():
         thread.join(timeout=5.0)
-    h = handle_box[0]
-    if h is not None:
-        handle_box[0] = None
-        try:
-            _close_unbuffered(h)
-        except Exception:
-            pass
     empty = [_as_binding(torch.empty(0, dtype=e.dtype), e.is_param) for e in entries]
     for layer_leaves in leaves:
         for (parent, leaf), e, t in zip(layer_leaves, entries, empty):
@@ -582,8 +543,7 @@ class StrataRingModuleList(nn.Module):
         # Disk tier: one unbuffered handle and two pinned staging buffers filled by an I/O thread.
         # Mutable boxes hold handle and reader controls so the GC finalizer can clean them up without
         # capturing a strong reference to `self`.
-        self._disk_file_ref: Optional[int] = None
-        self._handle_box: list[Optional[int]] = [None]
+        self._disk_file: Any = None  # ComfyUI TensorFileSlice of the checkpoint that disk-tier blocks read from
         self._staging: list[torch.Tensor] = []
         self._disk_order: list[int] = []
         self._reader: Optional[threading.Thread] = None
@@ -599,7 +559,6 @@ class StrataRingModuleList(nn.Module):
             _finalize_ring,
             self._leaves,
             self._entries,
-            self._handle_box,
             self._reader_ctl,
         )
         self.set_pinned_budget(max_pinned_blocks)
@@ -676,16 +635,6 @@ class StrataRingModuleList(nn.Module):
             _RingBlockCallable(self, i) for i in range(self._n_layers)
         ]
 
-    @property
-    def _disk_handle(self) -> Optional[int]:
-        return self._handle_box[0]
-
-    def _close_disk_handle(self) -> None:
-        h = self._handle_box[0]
-        if h is not None:
-            self._handle_box[0] = None
-            _close_unbuffered(h)
-
     def __len__(self) -> int:
         return self._n_layers
 
@@ -713,8 +662,8 @@ class StrataRingModuleList(nn.Module):
                 if i in self._disk_plans:
                     continue
                 built = _build_disk_plan(raws)
-                if built is not None and self._disk_file_ref in (None, built[1]):
-                    self._disk_file_ref = built[1]
+                if built is not None and (self._disk_file is None or self._disk_file.file_ref == built[1].file_ref):
+                    self._disk_file = self._disk_file or built[1]
                     self._disk_plans[i] = built[0]
                     self._host_slabs[i] = None
                     self._bind_host_layer(i)
@@ -733,16 +682,12 @@ class StrataRingModuleList(nn.Module):
         self._unbacked_over_budget = unbacked
         self._other_shard_over_budget = other_shard
         if self._disk_plans:
-            if self._handle_box[0] is None:
-                self._handle_box[0] = _open_unbuffered(self._disk_file_ref)
             staging_bytes = max(sum(r[1] for r in p.runs) for p in self._disk_plans.values())
             if not self._staging or self._staging[0].numel() < staging_bytes:
                 self._staging = []
-                self._staging = [_alloc_pinned_slab(staging_bytes) for _ in range(2)]
-                assert all(s.data_ptr() % _IO_ALIGN == 0 for s in self._staging)
+                self._staging = [_alloc_staging(staging_bytes) for _ in range(2)]
         else:
             self._staging = []
-            self._close_disk_handle()
         first_pinned = next((s for s in self._host_slabs if s is not None), None)
         if first_pinned is None and self._staging:
             first_pinned = self._staging[0]
@@ -969,10 +914,9 @@ class StrataRingModuleList(nn.Module):
         Pinned RAM slabs stay warm; disk buffers and handle are rebuilt lazily on the next `ensure_gpu_ready()`.
         """
         self.release_gpu()
-        if self._disk_plans or self._staging or self._handle_box[0] is not None:
+        if self._disk_plans or self._staging:
             self._disk_plans.clear()
             self._staging = []
-            self._close_disk_handle()
             self._host_ready = False
 
     def release_all(self) -> None:
@@ -986,7 +930,6 @@ class StrataRingModuleList(nn.Module):
         self._disk_plans.clear()
         self._src.clear()
         self._staging = []
-        self._close_disk_handle()
         self._host_ready = False
         self._layer_patch_fns.clear()
         self._active_patch_fingerprint = None
@@ -1077,13 +1020,11 @@ class StrataRingModuleList(nn.Module):
         self._free[k].put(freed)
 
     @staticmethod
-    def _read_block_runs(handle: int, idx: int, runs: list[tuple[int, int, int]], staging: torch.Tensor) -> None:
-        base = staging.data_ptr()
+    def _read_block_runs(file: Any, runs: list[tuple[int, int, int]], staging: torch.Tensor) -> None:
         for f_off, nbytes, s_off in runs:
-            got = _pread(handle, base + s_off, f_off, nbytes)
-            # Only the sector-rounded tail of the last run may lie past EOF
-            if got <= nbytes - _IO_ALIGN:
-                raise OSError(f"short read of block {idx}: {got} of {nbytes} bytes at offset {f_off}")
+            # ComfyUI reads its own tensors from this file under the same lock
+            with file.lock:
+                staging.hostbuf.read_file_slice(file.file_ref, f_off, nbytes, offset=s_off)
 
     @staticmethod
     def _reader_loop(
@@ -1105,13 +1046,11 @@ class StrataRingModuleList(nn.Module):
                     return
                 idx = ring._disk_order[pos]
                 staging = ring._staging[k]
-                handle = ring._handle_box[0]
+                file = ring._disk_file
                 runs = ring._disk_plans[idx].runs
                 n_disk = len(ring._disk_order)
                 del ring
-                if handle is None:
-                    return
-                StrataRingModuleList._read_block_runs(handle, idx, runs, staging)
+                StrataRingModuleList._read_block_runs(file, runs, staging)
                 del staging
                 staged.put((k, idx))
                 k ^= 1

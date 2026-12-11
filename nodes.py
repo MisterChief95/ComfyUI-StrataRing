@@ -681,6 +681,10 @@ class StrataRingOffload:
         dm = m.model.diffusion_model
         load_device = m.load_device if getattr(m.load_device, "type", "") == "cuda" else mm.get_torch_device()
 
+        if m.is_dynamic():
+            # Packing hides the block layers from ComfyUI and strips their pin records: release ComfyUI's RAM pins
+            # first, or a model that already ran without StrataRing crashes on its next unload
+            m.partially_unload_ram(1e32)
         rings = _discover_or_attach_rings(dm, device=load_device, max_pinned_ram_gb=max_pinned_ram_gb if disk_streaming else None)
         ring_attrs = tuple(rings.keys())
 

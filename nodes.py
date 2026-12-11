@@ -12,7 +12,7 @@ from typing import Any, Callable, Optional
 import torch
 import torch.nn as nn
 
-from .ring_streamer import StrataRingModuleList, inspect_homogeneous_module_list
+from .ring_streamer import StrataRingModuleList, _alloc_pinned_slab, inspect_homogeneous_module_list
 
 logger = logging.getLogger("ComfyUI-StrataRing")
 
@@ -55,9 +55,10 @@ def _discover_or_attach_rings(
         if isinstance(obj, StrataRingModuleList):
             ring = obj
             max_pinned = None if budget is None else budget // ring.slab_bytes
-            prev = (ring.max_pinned_blocks, len(ring._disk_plans))
+            # The tier layout follows from max_pinned_blocks alone; a detach drops disk buffers but keeps it
+            prev = ring.max_pinned_blocks
             ring.set_pinned_budget(max_pinned)
-            verb = "Re-tiered" if (ring.max_pinned_blocks, len(ring._disk_plans)) != prev else None
+            verb = "Re-tiered" if ring.max_pinned_blocks != prev else None
         elif isinstance(obj, nn.ModuleList):
             spec = inspect_homogeneous_module_list(obj, min_blocks=4, min_total_bytes=128 * 1024 * 1024)
             if spec is None:
@@ -75,8 +76,21 @@ def _discover_or_attach_rings(
         if verb is None:
             continue
         if n_disk < len(ring) - ring.max_pinned_blocks:
-            print(f"[StrataRing] {len(ring) - ring.max_pinned_blocks - n_disk} blocks over max_pinned_ram_gb were pinned anyway: "
-                  f"their weights are not file-backed (disk streaming needs ComfyUI DynamicVRAM loading)", flush=True)
+            reasons = []
+            if ring._unbacked_over_budget:
+                reasons.append(
+                    f"{ring._unbacked_over_budget} not file-backed (disk streaming needs ComfyUI DynamicVRAM loading)"
+                )
+            if ring._other_shard_over_budget:
+                reasons.append(
+                    f"{ring._other_shard_over_budget} in another checkpoint shard (disk streaming supports single-file checkpoints)"
+                )
+            reason_str = "; ".join(reasons) or "their weights could not be streamed from disk"
+            print(
+                f"[StrataRing] {len(ring) - ring.max_pinned_blocks - n_disk} blocks over max_pinned_ram_gb were pinned anyway: "
+                f"{reason_str}",
+                flush=True,
+            )
         q_tag = " [quantized]" if ring.has_quantized_weights else ""
         disk_tag = f", {n_disk} streamed from disk" if n_disk else ""
         dma_tag = "PINNED_DMA" if ring.is_pinned_dma else "UNPINNED"
@@ -131,23 +145,11 @@ def _stage_patch_item_to_device(patch_item: tuple, device: torch.device) -> tupl
     return patch_item
 
 
-def _try_build_fast_lora_op(
+def _parse_fast_lora_patch(
     patch_item: tuple,
-    device: torch.device,
     target_dtype: torch.dtype,
-    stream_from_cpu: bool = False,
-) -> Optional[Callable[[torch.Tensor], None]]:
-    """Build a zero-allocation in-place cuBLAS `addmm_` op for standard low-rank LoRA patches.
-
-    Computes `W = strength_model * W + (strength * alpha / rank) * (up @ down)` directly
-    into the transient GPU ring-slab view with 0 bytes of temporary VRAM allocation and
-    FP32 Tensor Core accumulation — avoiding ComfyUI's 192-384 MB FP32 scratch buffers
-    per linear layer. When `stream_from_cpu=True` (used automatically for large LoRAs
-    such as 1.8 GB video Turbo LoRAs), keeps `up`/`down` in pinned CPU RAM and streams
-    only one layer's LoRA slice at a time (0 MB resident LoRA VRAM). Returns None for
-    exotic adapters (DoRA/LoHa/LoKr/Tucker/custom fn) so the caller seamlessly falls back
-    to `comfy.lora.calculate_weight`.
-    """
+) -> Optional[tuple[torch.Tensor, torch.Tensor, int, int, int, float, float, Any]]:
+    """Validate and extract `(up, down, rank, out_dim, in_dim, beta, eff_scale, offset)` for a standard LoRA."""
     strength, v, strength_model, offset, function = patch_item
     if function is not None or target_dtype not in (torch.bfloat16, torch.float16, torch.float32):
         return None
@@ -173,7 +175,12 @@ def _try_build_fast_lora_op(
         return None
 
     rank = int(down.shape[0])
-    if rank <= 0:
+    if rank <= 0 or up.shape[0] <= 0 or (up.numel() % up.shape[0]) != 0 or (down.numel() % rank) != 0:
+        return None
+    out_dim = int(up.shape[0])
+    up_cols = up.numel() // out_dim
+    in_dim = down.numel() // rank
+    if up_cols != rank or in_dim <= 0:
         return None
     if alpha is not None:
         alpha_val = float(alpha.item() if isinstance(alpha, torch.Tensor) else alpha)
@@ -181,20 +188,53 @@ def _try_build_fast_lora_op(
     else:
         eff_scale = float(strength)
     beta = float(strength_model)
+    return up, down, rank, out_dim, in_dim, beta, eff_scale, offset
+
+
+def _try_build_fast_lora_op(
+    patch_item: tuple,
+    device: torch.device,
+    target_dtype: torch.dtype,
+    stream_from_cpu: bool = False,
+    slab_alloc: Optional[Callable[[tuple[int, ...], torch.dtype], tuple[torch.Tensor, torch.Tensor]]] = None,
+) -> Optional[Callable[[torch.Tensor], None]]:
+    """Build a zero-allocation in-place cuBLAS `addmm_` op for standard low-rank LoRA patches.
+
+    Computes `W = strength_model * W + (strength * alpha / rank) * (up @ down)` directly
+    into the transient GPU ring-slab view with 0 bytes of temporary VRAM allocation and
+    FP32 Tensor Core accumulation — avoiding ComfyUI's 192-384 MB FP32 scratch buffers
+    per linear layer. When `stream_from_cpu=True` (used automatically for large LoRAs
+    such as 1.8 GB video Turbo LoRAs), keeps `up`/`down` in a pinned anonymous host slab
+    and streams only one layer's LoRA slice at a time (0 MB resident LoRA VRAM). Returns None
+    for exotic adapters (DoRA/LoHa/LoKr/Tucker/custom fn) so the caller seamlessly falls back
+    to `comfy.lora.calculate_weight`.
+    """
+    parsed = _parse_fast_lora_patch(patch_item, target_dtype)
+    if parsed is None:
+        return None
+    up, down, rank, out_dim, in_dim, beta, eff_scale, offset = parsed
 
     if stream_from_cpu:
-        up_cpu = up.detach().reshape(up.shape[0], -1).to(device="cpu", dtype=target_dtype).contiguous()
-        down_cpu = down.detach().reshape(rank, -1).to(device="cpu", dtype=target_dtype).contiguous()
-        if up_cpu.shape[1] != down_cpu.shape[0]:
-            return None
-        out_dim, in_dim = int(up_cpu.shape[0]), int(down_cpu.shape[1])
-        try:
-            up_cpu = up_cpu.pin_memory()
-            down_cpu = down_cpu.pin_memory()
-        except Exception:
-            pass
+        if slab_alloc is None:
+            up_bytes = (out_dim * rank * target_dtype.itemsize + 255) & ~255
+            down_bytes = (rank * in_dim * target_dtype.itemsize + 255) & ~255
+            total = (up_bytes + down_bytes + 4095) & ~4095
+            owner = _alloc_pinned_slab(total)
+            up_cpu = owner[: out_dim * rank * target_dtype.itemsize].view(target_dtype).view(out_dim, rank)
+            down_cpu = (
+                owner[up_bytes : up_bytes + rank * in_dim * target_dtype.itemsize]
+                .view(target_dtype)
+                .view(rank, in_dim)
+            )
+        else:
+            up_cpu, owner = slab_alloc((out_dim, rank), target_dtype)
+            down_cpu, _ = slab_alloc((rank, in_dim), target_dtype)
+        up_cpu.copy_(up.detach().reshape(out_dim, rank).to(device="cpu", dtype=target_dtype))
+        down_cpu.copy_(down.detach().reshape(rank, in_dim).to(device="cpu", dtype=target_dtype))
 
-        def _apply_streamed(weight_view: torch.Tensor) -> None:
+        # Keep `owner` (the uint8 slab tensor carrying the cudaHostUnregister finalizer) alive as long
+        # as this closure is alive; dtype-reinterpreting views do not retain a ref to the uint8 base tensor.
+        def _apply_streamed(weight_view: torch.Tensor, _owner: torch.Tensor = owner) -> None:
             w = weight_view.narrow(offset[0], offset[1], offset[2]) if offset is not None else weight_view
             up_g = up_cpu.to(device=device, non_blocking=True)
             down_g = down_cpu.to(device=device, non_blocking=True)
@@ -209,11 +249,8 @@ def _try_build_fast_lora_op(
 
         return _apply_streamed
 
-    up_2d = up.detach().reshape(up.shape[0], -1).to(device=device, dtype=target_dtype, non_blocking=True).contiguous()
-    down_2d = down.detach().reshape(rank, -1).to(device=device, dtype=target_dtype, non_blocking=True).contiguous()
-    if up_2d.shape[1] != down_2d.shape[0]:
-        return None
-    out_dim, in_dim = int(up_2d.shape[0]), int(down_2d.shape[1])
+    up_2d = up.detach().reshape(out_dim, rank).to(device=device, dtype=target_dtype, non_blocking=True).contiguous()
+    down_2d = down.detach().reshape(rank, in_dim).to(device=device, dtype=target_dtype, non_blocking=True).contiguous()
 
     def _apply_fast(weight_view: torch.Tensor) -> None:
         w = weight_view.narrow(offset[0], offset[1], offset[2]) if offset is not None else weight_view
@@ -278,6 +315,7 @@ def _compile_layer_patch_fns(
 
     compiled: dict[int, list[tuple[str, Callable[[torch.Tensor], None]]]] = {}
 
+    matched: list[tuple[str, int, str, Any, list]] = []
     for key, patch_list in raw_patches.items():
         if not key.startswith(prefix) or not patch_list:
             continue
@@ -293,7 +331,39 @@ def _compile_layer_patch_fns(
         entry = ring._entry_by_name.get(param_name)
         if entry is None:
             continue
+        matched.append((key, layer_idx, param_name, entry, patch_list))
 
+    # Allocate a single contiguous pinned anonymous slab for all CPU-streamed fast LoRA tensors
+    # instead of calling `.pin_memory()` per tensor (which leaks into PyTorch's caching host allocator).
+    slab_alloc: Optional[Callable[[tuple[int, ...], torch.dtype], tuple[torch.Tensor, torch.Tensor]]] = None
+    if stream_from_cpu:
+        total_lora_bytes = 0
+        for _, _, _, entry, patch_list in matched:
+            if entry.quant is not None:
+                continue
+            target_dtype = entry.dtype
+            for p in patch_list:
+                parsed = _parse_fast_lora_patch(p, target_dtype)
+                if parsed is not None:
+                    _, _, rank, out_dim, in_dim, _, _, _ = parsed
+                    total_lora_bytes += (out_dim * rank * target_dtype.itemsize + 255) & ~255
+                    total_lora_bytes += (rank * in_dim * target_dtype.itemsize + 255) & ~255
+        if total_lora_bytes > 0:
+            lora_slab = _alloc_pinned_slab((total_lora_bytes + 4095) & ~4095)
+            slab_cursor = [0]
+
+            def _alloc_from_lora_slab(shape: tuple[int, ...], dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+                numel = 1
+                for dim in shape:
+                    numel *= dim
+                nbytes = numel * dtype.itemsize
+                pos = slab_cursor[0]
+                slab_cursor[0] = pos + ((nbytes + 255) & ~255)
+                return lora_slab[pos : pos + nbytes].view(dtype).view(shape), lora_slab
+
+            slab_alloc = _alloc_from_lora_slab
+
+    for key, layer_idx, param_name, entry, patch_list in matched:
         # Compile each patch in the chain: zero-alloc Tensor Core `addmm_` for standard LoRAs,
         # universal `comfy.lora.calculate_weight` fallback for exotic adapters (DoRA/LoHa/LoKr/diff).
         target_dtype = entry.quant.orig_dtype if entry.quant is not None else entry.dtype
@@ -301,7 +371,13 @@ def _compile_layer_patch_fns(
         for p in patch_list:
             # Quantized weights get requantized, so a one-ulp difference from ComfyUI's LoRA math flips int8 values:
             # use `calculate_weight` for them to match ComfyUI exactly
-            fast_op = None if entry.quant is not None else _try_build_fast_lora_op(p, device, target_dtype, stream_from_cpu=stream_from_cpu)
+            fast_op = (
+                None
+                if entry.quant is not None
+                else _try_build_fast_lora_op(
+                    p, device, target_dtype, stream_from_cpu=stream_from_cpu, slab_alloc=slab_alloc
+                )
+            )
             if fast_op is not None:
                 ops.append(fast_op)
             else:
@@ -703,11 +779,20 @@ class StrataRingOffload:
                 for ring in rings.values():
                     ring.set_layer_patches(None, {})
                     ring.release_gpu()
+            else:
+                for ring in rings.values():
+                    ring.rebind_streamed_to_host()
 
         def _on_detach(patcher: Any, unpatch_all: bool = True) -> None:
+            logger.debug(
+                "[StrataRing] _on_detach(unpatch_all=%s) on %s (%d rings)",
+                unpatch_all,
+                type(dm).__name__,
+                len(rings),
+            )
             for ring in rings.values():
                 ring.set_layer_patches(None, {})
-                ring.release_gpu()
+                ring.release_disk_buffers()
 
         # Replace any prior StrataRing callbacks cleanly on this clone
         for cb_type in (

@@ -8,8 +8,8 @@ Run stock and strata in separate processes (strata repacks the shared diffusion_
 Add `--lora NAME.safetensors` to run both modes with a LoRA on the model.
 Expected: Krea2 int8 is bit-exact (0.0). MiniMax H3 int8 drifts slightly because stock DynamicVRAM rounds the F16
 adaln_proj bias to bf16 while the ring casts F16 -> fp32 exactly (with the bias rounded, every block matches 0.0).
-LoRA on quantized weights differs by design: stock requantizes the patched weight to int8, the ring patches a bf16
-dequant on the fly; pass the no-LoRA stock output as <base_ref.pt> to see diff relative to the LoRA effect.
+LoRA on quantized weights is requantized in place on the ring slot to match stock ComfyUI's dynamic LoRA cast;
+pass the no-LoRA stock output as <base_ref.pt> to see diff relative to the LoRA effect.
 """
 from __future__ import annotations
 
@@ -73,12 +73,14 @@ def _run(args: argparse.Namespace) -> None:
 
     proc = psutil.Process()
     private = lambda: getattr(proc.memory_info(), "private", None) or proc.memory_info().rss  # noqa: E731  (Windows private bytes; RSS elsewhere)
-    peak = {"private": 0, "min_avail": 1 << 62}
+    rss = lambda: proc.memory_info().rss  # noqa: E731  (includes anonymous mmap slabs on Windows Working Set)
+    peak = {"private": 0, "rss": 0, "min_avail": 1 << 62}
     stop = threading.Event()
 
     def _sample() -> None:
         while not stop.is_set():
             peak["private"] = max(peak["private"], private())
+            peak["rss"] = max(peak["rss"], rss())
             peak["min_avail"] = min(peak["min_avail"], psutil.virtual_memory().available)
             time.sleep(0.1)
 
@@ -132,7 +134,8 @@ def _run(args: argparse.Namespace) -> None:
         r = next(iter(rings.values()))
         info.update(wrapped=list(rings), quantized=r.has_quantized_weights, pinned=r.is_pinned_dma,
                     slabs=f"{len(r)} x {r.slab_bytes / 2 ** 20:.1f} MB", pack_s=round(r.pack_s, 2),
-                    slab_total_gb=gb(r.total_bytes), private_after_pack_gb=gb(private()))
+                    slab_total_gb=gb(r.total_bytes), private_after_pack_gb=gb(private()),
+                    rss_after_pack_gb=gb(rss()))
         dm = m.model.diffusion_model
 
     torch.cuda.reset_peak_memory_stats()
@@ -142,7 +145,7 @@ def _run(args: argparse.Namespace) -> None:
         out = {k: v.float().cpu() for k, v in call().items()}  # warm-up (also first-call pack/compile)
         for ring in rings.values():
             info["quant_patch_fns"] = sum(e.quant is not None for v in ring._layer_patch_fns.values() for e, _ in v)
-            info["plain_patch_fns"] = sum(len(v) for v in ring._layer_patch_fns.values())
+            info["plain_patch_fns"] = sum(e.quant is None for v in ring._layer_patch_fns.values() for e, _ in v)
             assert info["quant_patch_fns"] + info["plain_patch_fns"] == info.get("lora_block_keys", 0), \
                 "LoRA patches did not all reach the streamed blocks"
             ring.reset_stats()
@@ -162,14 +165,17 @@ def _run(args: argparse.Namespace) -> None:
         info[f"stats.{attr}"] = {k: st[k] for k in ("ring_vram_mb", "avg_dma_ms", "avg_compute_ms", "hidden_dma_pct", "resident_blocks")}
     m.cleanup()
     if rings:
-        before = private()
+        before_priv = private()
+        before_rss = rss()
         for ring in rings.values():
             ring.release_all()
         gc.collect()
-        info["private_freed_by_release_all_gb"] = gb(before - private())
+        info["private_freed_by_release_all_gb"] = gb(before_priv - private())
+        info["rss_freed_by_release_all_gb"] = gb(before_rss - rss())
     stop.set()
     time.sleep(0.2)
     info["peak_private_gb"] = gb(peak["private"])
+    info["peak_rss_gb"] = gb(peak["rss"])
     info["min_avail_ram_gb"] = gb(peak["min_avail"])
 
     out_dir = Path(args.out)

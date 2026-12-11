@@ -577,6 +577,257 @@ def test_packs_in_model_dtype() -> None:
     print("PASS: test_packs_in_model_dtype (fp16-stored bias packed as model fp32, exact 0.0 diff)")
 
 
+def _make_file_backed_blocks(ref_blocks: nn.ModuleList):
+    """Write every tensor in `ref_blocks` to a temp file and attach `_comfy_tensor_file_slice` tags."""
+    import os
+    import tempfile
+    import types
+
+    blocks = copy.deepcopy(ref_blocks)
+    tensors = [t for blk in blocks for t in list(blk.parameters()) + list(blk.buffers())]
+    fd, path = tempfile.mkstemp(suffix=".bin")
+    offsets = []
+    with os.fdopen(fd, "wb") as f:
+        for t in reversed(tensors):
+            f.write(b"\0" * 112)
+            offsets.append(f.tell())
+            f.write(t.detach().contiguous().view(torch.uint8).numpy().tobytes())
+        f.write(b"\0" * 4096)
+    f = open(path, "rb")
+    if os.name == "nt":
+        import msvcrt
+
+        file_ref = msvcrt.get_osfhandle(f.fileno())
+    else:
+        file_ref = f.fileno()
+    for t, off in zip(reversed(tensors), offsets):
+        t.data.untyped_storage()._comfy_tensor_file_slice = types.SimpleNamespace(
+            file_ref=file_ref, offset=off, size=t.numel() * t.element_size()
+        )
+    return blocks, f, path
+
+
+def test_finalizer_cleans_handle_reader_and_layers() -> None:
+    """Dropping a disk-streaming ring without calling release_gpu/release_all must GC cleanly,
+    stop its reader thread, close the unbuffered file handle, unbind layer views, and fail dead proxies clearly."""
+    import gc
+    import os
+    import weakref
+
+    torch.manual_seed(11)
+    device = torch.device("cuda")
+    ref_blocks = nn.ModuleList([_ToyBlock(1024).to(torch.bfloat16) for _ in range(4)])
+    blocks, f, path = _make_file_backed_blocks(ref_blocks)
+    try:
+        ring = StrataRingModuleList(blocks, device=device, enable_timing=False, max_pinned_blocks=0)
+        ring.ensure_gpu_ready(device=device, cache_vram_gb=0.0)
+        ring_ref = weakref.ref(ring)
+        blk0 = ring._layers[0]
+        proxy0 = ring[0]
+        reader = ring._reader
+        handle = ring._disk_handle
+        assert reader is not None and reader.is_alive()
+        assert handle is not None
+
+        del ring, blocks
+        gc.collect()
+        assert ring_ref() is None, "StrataRingModuleList was kept alive (reader thread or proxy cycle)!"
+        assert not reader.is_alive(), "Finalizer did not stop the disk reader thread!"
+        assert blk0.fc1.weight.numel() == 0, "Finalizer did not unbind layer weight views!"
+
+        # Dead proxy must raise a clear RuntimeError instead of AttributeError on NoneType
+        for op in (lambda: proxy0(torch.empty(0)), lambda: proxy0.fc1):
+            try:
+                op()
+                raise AssertionError("Dead proxy should have raised RuntimeError")
+            except RuntimeError as exc:
+                assert "StrataRing" in str(exc), f"Unexpected error message: {exc}"
+
+        # Unbuffered handle must be closed
+        probe = torch.empty(4096, dtype=torch.uint8)
+        try:
+            ring_mod._pread(handle, probe.data_ptr(), 0, 4096)
+            raise AssertionError("Expected OSError on closed unbuffered handle")
+        except OSError:
+            pass
+    finally:
+        f.close()
+        os.remove(path)
+    print("PASS: test_finalizer_cleans_handle_reader_and_layers (GC stops reader, closes handle, unbinds layers, dead proxy error)")
+
+
+def test_disk_reader_error_recovery() -> None:
+    """After a transient disk read error with GPU still ready, the next run must restart the reader instead of hanging."""
+    import os
+
+    torch.manual_seed(13)
+    device = torch.device("cuda")
+    dim = 1024
+    x = torch.randn(2, 16, dim, device=device, dtype=torch.bfloat16)
+    ref_blocks = nn.ModuleList([_ToyBlock(dim).to(torch.bfloat16) for _ in range(4)])
+    with torch.inference_mode():
+        y_ref = _run_reference(copy.deepcopy(ref_blocks).to(device), x, steps=2)
+
+    blocks, f, path = _make_file_backed_blocks(ref_blocks)
+    try:
+        ring = StrataRingModuleList(blocks, device=device, enable_timing=False, max_pinned_blocks=0)
+        ring.ensure_gpu_ready(device=device, cache_vram_gb=0.0)
+        ring._stop_reader()  # restart under patched _pread so the first read deterministically fails
+
+        orig_pread = ring_mod._pread
+        failed = [False]
+
+        def flaky_pread(h, ptr, off, nbytes):
+            if not failed[0]:
+                failed[0] = True
+                raise OSError("simulated transient read failure")
+            return orig_pread(h, ptr, off, nbytes)
+
+        ring_mod._pread = flaky_pread
+        try:
+            ring._start_reader(0)
+            try:
+                with torch.inference_mode():
+                    ring[0](x)
+                raise AssertionError("Expected simulated OSError from disk reader")
+            except OSError as exc:
+                assert "simulated" in str(exc)
+        finally:
+            ring_mod._pread = orig_pread
+
+        assert ring._gpu_ready is True
+        assert ring._reader is None, "Reader should be reset after error"
+
+        # Immediately run without calling release_gpu() or ensure_gpu_ready(): reader must auto-restart
+        with torch.inference_mode():
+            y = _run_reference(ring, x, steps=2)
+        assert (y - y_ref).abs().max().item() == 0.0, "Post-error recovery parity mismatch!"
+        assert ring._reader is not None and ring._reader.is_alive()
+        ring.release_all()
+    finally:
+        f.close()
+        os.remove(path)
+    print("PASS: test_disk_reader_error_recovery (recovers & restarts reader cleanly without hang, exact 0.0 diff)")
+
+
+def test_rebind_and_release_disk_buffers() -> None:
+    """Verify `rebind_streamed_to_host()` and `release_disk_buffers()` with lazy rebuilding."""
+    import os
+
+    torch.manual_seed(17)
+    device = torch.device("cuda")
+    dim = 1024
+    x = torch.randn(2, 16, dim, device=device, dtype=torch.bfloat16)
+    ref_blocks = nn.ModuleList([_ToyBlock(dim).to(torch.bfloat16) for _ in range(5)])
+    with torch.inference_mode():
+        y_ref = _run_reference(copy.deepcopy(ref_blocks).to(device), x, steps=2)
+
+    # 1. Hybrid run with rebind_streamed_to_host() (simulating free_vram_after_sampling=False)
+    blocks, f, path = _make_file_backed_blocks(ref_blocks)
+    try:
+        ring = StrataRingModuleList(blocks, device=device, enable_timing=False, max_pinned_blocks=None)
+        cache_gb = (2 * ring.slab_bytes + 4096) / (1024 ** 3)
+        assert ring.ensure_gpu_ready(device=device, cache_vram_gb=cache_gb) == 2
+        with torch.inference_mode():
+            y1 = _run_reference(ring, x, steps=2)
+        assert (y1 - y_ref).abs().max().item() == 0.0
+        ring.rebind_streamed_to_host()
+        for idx in ring._stream_order:
+            assert ring._layers[idx].fc1.weight.device.type == "cpu"
+            assert torch.equal(ring._layers[idx].fc1.weight, ref_blocks[idx].fc1.weight)
+        for idx in ring._resident_indices:
+            assert ring._layers[idx].fc1.weight.device.type == "cuda"
+        # Next run still works bit-exact with residents still on GPU
+        with torch.inference_mode():
+            y2 = _run_reference(ring, x, steps=2)
+        assert (y2 - y_ref).abs().max().item() == 0.0
+
+        # 2. release_disk_buffers() on disk-tier ring drops staging/plans/handle and rebuilds lazily
+        ring.set_pinned_budget(0)
+        assert len(ring._disk_plans) == 5 and ring._disk_handle is not None and len(ring._staging) == 2
+        ring.release_disk_buffers()
+        assert ring._host_ready is False
+        assert ring._disk_handle is None and not ring._staging and not ring._disk_plans
+        assert ring.ensure_gpu_ready(device=device, cache_vram_gb=0.0) == 0
+        assert ring._host_ready is True and ring._disk_handle is not None and len(ring._disk_plans) == 5
+        with torch.inference_mode():
+            y4 = _run_reference(ring, x, steps=2)
+        assert (y4 - y_ref).abs().max().item() == 0.0
+        ring.release_all()
+    finally:
+        f.close()
+        os.remove(path)
+    print("PASS: test_rebind_and_release_disk_buffers (rebind_streamed_to_host, release_disk_buffers, exact 0.0 diff)")
+
+
+def test_hardening_and_single_slab_lora() -> None:
+    """Verify __getattr__ bounds/ASCII, negative max_pinned_blocks clamp, mixed model_dtype rejection,
+    zero-byte side buffer guard, and single-slab CPU-streamed LoRA allocation."""
+    import types
+
+    torch.manual_seed(19)
+    device = torch.device("cuda")
+    ref_blocks = nn.ModuleList([_ToyBlock(128).to(torch.bfloat16) for _ in range(4)])
+
+    # Mixed target model_dtype across blocks must be rejected by inspect_homogeneous_module_list
+    mixed = copy.deepcopy(ref_blocks)
+    mixed[0].fc1.bias_comfy_model_dtype = torch.float32
+    mixed[1].fc1.bias_comfy_model_dtype = torch.bfloat16
+    assert ring_mod.inspect_homogeneous_module_list(mixed, min_blocks=2, min_total_bytes=0) is None
+
+    # Negative max_pinned_blocks clamps to 0 without skipping initialization
+    ring = StrataRingModuleList(copy.deepcopy(ref_blocks), device=device, enable_timing=False, max_pinned_blocks=-1)
+    assert ring.max_pinned_blocks == 0
+    assert ring._host_ready is True
+
+    # __getattr__ raises AttributeError (not IndexError/ValueError) on out-of-range or non-ASCII digits
+    assert getattr(ring, "0") is ring._layers[0]
+    assert not hasattr(ring, "999")
+    assert not hasattr(ring, "²")
+
+    # Zero-byte side buffer guard in _build_disk_plan
+    big = torch.zeros(1024, 1024, dtype=torch.bfloat16)
+    big.untyped_storage()._comfy_tensor_file_slice = types.SimpleNamespace(
+        file_ref=1, offset=4096, size=big.numel() * big.element_size()
+    )
+    empty_t = torch.empty(0, dtype=torch.bfloat16)
+    e_big = ring_mod._SlabEntry("w", big.shape, big.dtype, 0, big.numel() * big.element_size(), True)
+    e_empty = ring_mod._SlabEntry("b", empty_t.shape, empty_t.dtype, e_big.nbytes, 0, False)
+    plan, fref = ring_mod._build_disk_plan([(big, e_big), (empty_t, e_empty)])
+    assert fref == 1 and plan.side is None and plan.side_parts == []
+
+    # Single pinned slab shared across all streamed LoRA tensors in _compile_layer_patch_fns
+    nodes_mod = import_module(f"{REPO_ROOT.name}.nodes")
+    raw_patches = {}
+    for i in range(len(ring)):
+        up = torch.randn(256, 8, dtype=torch.bfloat16) * 0.05
+        down = torch.randn(8, 128, dtype=torch.bfloat16) * 0.05
+        raw_patches[f"diffusion_model.blocks.{i}.fc1.weight"] = [
+            (1.0, ("lora", (up, down, 8.0, None, None, None)), 1.0, None, None)
+        ]
+    # Force stream_from_cpu=True with max_gpu_lora_mb=0.0
+    compiled = nodes_mod._compile_layer_patch_fns("blocks", ring, raw_patches, device, max_gpu_lora_mb=0.0)
+    assert len(compiled) == len(ring)
+    storage_ptrs = set()
+    owners = set()
+    for items in compiled.values():
+        _, fn = items[0]
+        if fn.__defaults__:
+            for d in fn.__defaults__:
+                if isinstance(d, torch.Tensor):
+                    assert d.is_pinned(), "LoRA slab owner must stay pinned while compiled ops are live"
+                    owners.add(id(d))
+        for cell in fn.__closure__ or ():
+            val = cell.cell_contents
+            if isinstance(val, torch.Tensor):
+                assert val.is_pinned(), "Streamed LoRA view should reside in a pinned anonymous slab"
+                storage_ptrs.add(val.untyped_storage().data_ptr())
+    assert len(storage_ptrs) == 1, f"Expected 1 shared LoRA pinned slab across all layers, got {len(storage_ptrs)}"
+    assert len(owners) == 1, f"Expected 1 shared LoRA slab owner across all layers, got {len(owners)}"
+    ring.release_all()
+    print("PASS: test_hardening_and_single_slab_lora (bounds/ASCII, clamp, dtype check, 0B side, 1 shared LoRA slab)")
+
+
 if __name__ == "__main__":
     t0 = time.perf_counter()
     test_pure_and_hybrid_parity_even_and_odd()
@@ -588,4 +839,8 @@ if __name__ == "__main__":
     test_disk_tier_parity()
     test_per_layer_object_patches()
     test_packs_in_model_dtype()
+    test_finalizer_cleans_handle_reader_and_layers()
+    test_disk_reader_error_recovery()
+    test_rebind_and_release_disk_buffers()
+    test_hardening_and_single_slab_lora()
     print(f"ALL UNIT TESTS PASSED in {time.perf_counter() - t0:.2f}s")

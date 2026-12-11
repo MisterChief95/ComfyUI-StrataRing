@@ -220,12 +220,15 @@ def _build_disk_plan(raws: list[tuple[torch.Tensor, _SlabEntry]]) -> Optional[tu
     side_parts = []
     if small:
         side_bytes = sum((n + 255) & ~255 for _, n, _ in small)
-        side = _alloc_pinned_slab(side_bytes)
-        pos = 0
-        for slab_off, nbytes, src in small:
-            side[pos : pos + nbytes].view(src.dtype).view(src.shape).copy_(src.detach().cpu())
-            side_parts.append((pos, slab_off, nbytes))
-            pos += (nbytes + 255) & ~255
+        if side_bytes > 0:
+            side = _alloc_pinned_slab(side_bytes)
+            pos = 0
+            for slab_off, nbytes, src in small:
+                if nbytes == 0:
+                    continue
+                side[pos : pos + nbytes].view(src.dtype).view(src.shape).copy_(src.detach().cpu())
+                side_parts.append((pos, slab_off, nbytes))
+                pos += (nbytes + 255) & ~255
     return _DiskPlan(runs, parts, side, side_parts), file_ref
 
 
@@ -234,9 +237,12 @@ def _alloc_pinned_slab(nbytes: int) -> torch.Tensor:
     # power of two (a 370 MB slab costs 512 MB) and never returns freed blocks. torch.empty is no better on
     # Windows, where mimalloc keeps freed slabs committed. Register an exact-size anonymous mapping instead:
     # page-aligned, and unmapped as soon as the last tensor on it is freed.
-    slab = torch.frombuffer(mmap.mmap(-1, nbytes), dtype=torch.uint8)
+    buf = mmap.mmap(-1, nbytes) if os.name == "nt" else mmap.mmap(-1, nbytes, flags=mmap.MAP_PRIVATE)
+    slab = torch.frombuffer(buf, dtype=torch.uint8)
     if torch.cuda.cudart().cudaHostRegister(slab.data_ptr(), nbytes, 0) != torch.cuda.cudart().cudaError.success:
         raise RuntimeError(f"cudaHostRegister failed for a {nbytes / 2 ** 20:.0f} MB slab")
+    # Attach finalizer to `slab` (not `buf`): CPython's mmap_dealloc unmaps before clearing weakrefs,
+    # whereas THPVariable_dealloc clears weakrefs before dropping Storage/mmap, so unregister runs while mapped.
     weakref.finalize(slab, torch.cuda.cudart().cudaHostUnregister, slab.data_ptr())
     return slab
 
@@ -322,9 +328,13 @@ def _build_entry(name: str, raw: torch.Tensor, is_param: bool, offset: int, mode
     return None
 
 
-def _matches_entry(raw: torch.Tensor, e: _SlabEntry) -> bool:
+def _matches_entry(raw: torch.Tensor, e: _SlabEntry, model_dtype: Optional[torch.dtype] = None) -> bool:
     if e.quant is None:
-        return type(raw) is torch.Tensor and raw.shape == e.shape
+        if type(raw) is not torch.Tensor or raw.shape != e.shape:
+            return False
+        if model_dtype is not None and model_dtype != e.dtype:
+            return False
+        return True
     if not _is_quantized_tensor(raw):
         return False
     q = e.quant
@@ -400,7 +410,11 @@ def inspect_homogeneous_module_list(
             if src is None:
                 return None
             raw = src.data if e.is_param else src
-            if not _matches_entry(raw, e):
+            target_dtype = None
+            if e.quant is None:
+                parent, leaf = _get_parent_and_leaf(blk, e.name)
+                target_dtype = getattr(parent, leaf + "_comfy_model_dtype", raw.dtype)
+            if not _matches_entry(raw, e, target_dtype):
                 return None
 
     return entries, slab_bytes, total_bytes
@@ -416,14 +430,23 @@ class _RingBlockCallable:
     walkers safely treat StrataRing-managed blocks as a no-op.
     """
 
-    __slots__ = ("_ring", "_idx")
+    __slots__ = ("_ring_ref", "_idx")
 
     def __init__(self, ring: "StrataRingModuleList", idx: int):
-        self._ring = ring
+        self._ring_ref = weakref.ref(ring)
         self._idx = idx
 
+    def _get_ring(self) -> "StrataRingModuleList":
+        ring = object.__getattribute__(self, "_ring_ref")()
+        if ring is None:
+            idx = object.__getattribute__(self, "_idx")
+            raise RuntimeError(
+                f"StrataRing block proxy {idx} was accessed after its StrataRingModuleList was released"
+            )
+        return ring
+
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        return self._ring._exec_block(self._idx, args, kwargs)
+        return self._get_ring()._exec_block(object.__getattribute__(self, "_idx"), args, kwargs)
 
     def modules(self) -> Iterator[nn.Module]:
         return iter(())
@@ -435,9 +458,38 @@ class _RingBlockCallable:
         return iter(())
 
     def __getattr__(self, name: str) -> Any:
-        ring = object.__getattribute__(self, "_ring")
+        ring = self._get_ring()
         idx = object.__getattribute__(self, "_idx")
         return getattr(ring._layers[idx], name)
+
+
+def _finalize_ring(
+    leaves: list[list[tuple[nn.Module, str]]],
+    entries: list[_SlabEntry],
+    handle_box: list[Optional[int]],
+    reader_ctl: list[Any],
+) -> None:
+    """Release OS handles, stop any lingering disk-reader thread, and drop layer weight views on GC."""
+    stop, free, thread = reader_ctl[0], reader_ctl[1], reader_ctl[2]
+    reader_ctl[0] = reader_ctl[1] = reader_ctl[2] = None
+    if stop is not None:
+        stop.set()
+    if free is not None:
+        for q in free:
+            q.put(None)
+    if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+        thread.join(timeout=5.0)
+    h = handle_box[0]
+    if h is not None:
+        handle_box[0] = None
+        try:
+            _close_unbuffered(h)
+        except Exception:
+            pass
+    empty = [_as_binding(torch.empty(0, dtype=e.dtype), e.is_param) for e in entries]
+    for layer_leaves in leaves:
+        for (parent, leaf), e, t in zip(layer_leaves, entries, empty):
+            (parent._parameters if e.is_param else parent._buffers)[leaf] = t
 
 
 class StrataRingModuleList(nn.Module):
@@ -527,14 +579,29 @@ class StrataRingModuleList(nn.Module):
                 gc.collect()
                 if _libc_trim is not None:
                     _libc_trim(0)
-        # Disk tier: one unbuffered handle and two pinned staging buffers filled by an I/O thread
+        # Disk tier: one unbuffered handle and two pinned staging buffers filled by an I/O thread.
+        # Mutable boxes hold handle and reader controls so the GC finalizer can clean them up without
+        # capturing a strong reference to `self`.
         self._disk_file_ref: Optional[int] = None
-        self._disk_handle: Optional[int] = None
+        self._handle_box: list[Optional[int]] = [None]
         self._staging: list[torch.Tensor] = []
         self._disk_order: list[int] = []
         self._reader: Optional[threading.Thread] = None
+        self._reader_ctl: list[Any] = [None, None, None]  # [stop_event, free_queues, thread]
         self._gpu_ready: bool = False
+        self._host_ready: bool = False
+        self._target_pinned_blocks: Optional[int] = max_pinned_blocks
         self.max_pinned_blocks: int = -1
+        self._unbacked_over_budget: int = 0
+        self._other_shard_over_budget: int = 0
+        self._finalizer = weakref.finalize(
+            self,
+            _finalize_ring,
+            self._leaves,
+            self._entries,
+            self._handle_box,
+            self._reader_ctl,
+        )
         self.set_pinned_budget(max_pinned_blocks)
         self.pack_s: float = time.perf_counter() - t0
         if _libc_trim is not None:
@@ -609,19 +676,37 @@ class StrataRingModuleList(nn.Module):
             _RingBlockCallable(self, i) for i in range(self._n_layers)
         ]
 
+    @property
+    def _disk_handle(self) -> Optional[int]:
+        return self._handle_box[0]
+
+    def _close_disk_handle(self) -> None:
+        h = self._handle_box[0]
+        if h is not None:
+            self._handle_box[0] = None
+            _close_unbuffered(h)
+
     def __len__(self) -> int:
         return self._n_layers
 
-    def set_pinned_budget(self, max_pinned_blocks: Optional[int]) -> None:
+    def set_pinned_budget(self, max_pinned_blocks: Optional[int], *, force: bool = False) -> None:
         """Pin at most `max_pinned_blocks` interleaved blocks in host RAM and stream the other file-backed
         blocks from their checkpoint file on every step (None pins all). Re-tiers an already packed ring."""
-        n_pinned = self._n_layers if max_pinned_blocks is None else min(self._n_layers, max_pinned_blocks)
-        if n_pinned == self.max_pinned_blocks:
+        n_pinned = self._n_layers if max_pinned_blocks is None else max(0, min(self._n_layers, max_pinned_blocks))
+        if not force and self._host_ready and n_pinned == self.max_pinned_blocks:
             return
+        self._target_pinned_blocks = max_pinned_blocks
         self.max_pinned_blocks = n_pinned
         self.release_gpu()
         pinned_idx = _compute_interleaved_resident_indices(self._n_layers, n_pinned)
-        for i, src in self._src.items():
+        unbacked = 0
+        other_shard = 0
+        for i in range(self._n_layers):
+            src = self._src.get(i)
+            if src is None:
+                if i not in pinned_idx:
+                    unbacked += 1
+                continue
             raws = [(src[e.name], e) for e in self._entries]
             if i not in pinned_idx:
                 if i in self._disk_plans:
@@ -632,6 +717,10 @@ class StrataRingModuleList(nn.Module):
                     self._disk_plans[i] = built[0]
                     self._host_slabs[i] = None
                     continue
+                if built is None:
+                    unbacked += 1
+                else:
+                    other_shard += 1
             if self._host_slabs[i] is None:
                 slab = _alloc_pinned_slab(self.slab_bytes)
                 for raw, e in raws:
@@ -639,29 +728,34 @@ class StrataRingModuleList(nn.Module):
                 self._host_slabs[i] = slab
                 self._disk_plans.pop(i, None)
 
+        self._unbacked_over_budget = unbacked
+        self._other_shard_over_budget = other_shard
         if self._disk_plans:
-            if self._disk_handle is None:
-                self._disk_handle = _open_unbuffered(self._disk_file_ref)
+            if self._handle_box[0] is None:
+                self._handle_box[0] = _open_unbuffered(self._disk_file_ref)
             staging_bytes = max(sum(r[1] for r in p.runs) for p in self._disk_plans.values())
             if not self._staging or self._staging[0].numel() < staging_bytes:
+                self._staging = []
                 self._staging = [_alloc_pinned_slab(staging_bytes) for _ in range(2)]
                 assert all(s.data_ptr() % _IO_ALIGN == 0 for s in self._staging)
         else:
             self._staging = []
-            if self._disk_handle is not None:
-                _close_unbuffered(self._disk_handle)
-                self._disk_handle = None
+            self._close_disk_handle()
         first_pinned = next((s for s in self._host_slabs if s is not None), None)
-        if first_pinned is None:
+        if first_pinned is None and self._staging:
             first_pinned = self._staging[0]
-        self.is_pinned_dma: bool = first_pinned.is_pinned()
-        self.is_page_aligned: bool = first_pinned.data_ptr() % 4096 == 0
+        self.is_pinned_dma: bool = bool(first_pinned is not None and first_pinned.is_pinned())
+        self.is_page_aligned: bool = bool(first_pinned is not None and first_pinned.data_ptr() % 4096 == 0)
+        self._host_ready = True
         self._bind_host()
 
     def __getattr__(self, name: str) -> Any:
         # `blocks.N` resolves to layer N's module, so ComfyUI object patches such as `blocks.N.forward` apply
-        if name.isdigit():
-            return self._layers[int(name)]
+        if name.isascii() and name.isdigit():
+            idx = int(name)
+            if 0 <= idx < self._n_layers:
+                return self._layers[idx]
+            raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
         return super().__getattr__(name)
 
     def _save_to_state_dict(
@@ -705,13 +799,24 @@ class StrataRingModuleList(nn.Module):
         for (parent, leaf), e, t in zip(self._leaves[idx], self._entries, binding):
             (parent._parameters if e.is_param else parent._buffers)[leaf] = t
 
+    def _bind_host_layer(self, idx: int) -> None:
+        slab = self._host_slabs[idx]
+        if slab is not None:
+            self._bind_layer(idx, self._slab_binding(slab))
+        else:
+            self._bind_layer(idx, [_as_binding(self._src[idx][e.name], e.is_param) for e in self._entries])
+
     def _bind_host(self) -> None:
         """Bind every layer to zero-copy CPU views of its weights (pinned slab or checkpoint mmap)."""
-        for i, slab in enumerate(self._host_slabs):
-            if slab is not None:
-                self._bind_layer(i, self._slab_binding(slab))
-            else:
-                self._bind_layer(i, [_as_binding(self._src[i][e.name], e.is_param) for e in self._entries])
+        for i in range(self._n_layers):
+            self._bind_host_layer(i)
+
+    def rebind_streamed_to_host(self) -> None:
+        """Rebind streamed layers back to their own host weights while keeping GPU slabs and residents intact."""
+        if not self._gpu_ready:
+            return
+        for idx in self._stream_order:
+            self._bind_host_layer(idx)
 
     def ensure_gpu_ready(
         self,
@@ -741,6 +846,8 @@ class StrataRingModuleList(nn.Module):
             self._device = new_dev
         if enable_timing is not None:
             self._enable_timing = enable_timing
+        if not self._host_ready:
+            self.set_pinned_budget(self._target_pinned_blocks, force=True)
 
         # Determine target resident block count
         target_resident = 0
@@ -779,6 +886,8 @@ class StrataRingModuleList(nn.Module):
 
         # Fast path: already allocated with identical resident count
         if self._gpu_ready and len(self._resident_indices) == target_resident:
+            if self._disk_order and self._reader is None:
+                self._start_reader(0)
             return target_resident
 
         # Reconfigure cleanly if changing resident count
@@ -852,6 +961,18 @@ class StrataRingModuleList(nn.Module):
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
+    def release_disk_buffers(self) -> None:
+        """Free GPU slabs plus disk-tier staging/side buffers and close the checkpoint handle.
+
+        Pinned RAM slabs stay warm; disk buffers and handle are rebuilt lazily on the next `ensure_gpu_ready()`.
+        """
+        self.release_gpu()
+        if self._disk_plans or self._staging or self._handle_box[0] is not None:
+            self._disk_plans.clear()
+            self._staging = []
+            self._close_disk_handle()
+            self._host_ready = False
+
     def release_all(self) -> None:
         """Free both GPU VRAM slabs and pinned host slabs."""
         self.release_gpu()
@@ -863,9 +984,8 @@ class StrataRingModuleList(nn.Module):
         self._disk_plans.clear()
         self._src.clear()
         self._staging = []
-        if self._disk_handle is not None:
-            _close_unbuffered(self._disk_handle)
-            self._disk_handle = None
+        self._close_disk_handle()
+        self._host_ready = False
         self._layer_patch_fns.clear()
         self._active_patch_fingerprint = None
         gc.collect()
@@ -919,6 +1039,8 @@ class StrataRingModuleList(nn.Module):
 
     def _enqueue_prefetch(self, slot: int, layer_idx: int) -> None:
         assert self._dma_stream is not None
+        self._slot_loaded_idx[slot] = -1
+        self._slot_patched[slot] = False
         with torch.cuda.stream(self._dma_stream):
             self._dma_stream.wait_event(self._comp_done[slot])
             if self._enable_timing:
@@ -952,15 +1074,23 @@ class StrataRingModuleList(nn.Module):
         freed.record()
         self._free[k].put(freed)
 
-    def _read_block(self, idx: int, staging: torch.Tensor) -> None:
+    @staticmethod
+    def _read_block_runs(handle: int, idx: int, runs: list[tuple[int, int, int]], staging: torch.Tensor) -> None:
         base = staging.data_ptr()
-        for f_off, nbytes, s_off in self._disk_plans[idx].runs:
-            got = _pread(self._disk_handle, base + s_off, f_off, nbytes)
+        for f_off, nbytes, s_off in runs:
+            got = _pread(handle, base + s_off, f_off, nbytes)
             # Only the sector-rounded tail of the last run may lie past EOF
             if got <= nbytes - _IO_ALIGN:
                 raise OSError(f"short read of block {idx}: {got} of {nbytes} bytes at offset {f_off}")
 
-    def _reader_loop(self, pos: int, free: list, staged: queue.SimpleQueue, stop: threading.Event) -> None:
+    @staticmethod
+    def _reader_loop(
+        ring_ref: "weakref.ReferenceType[StrataRingModuleList]",
+        pos: int,
+        free: list[queue.SimpleQueue],
+        staged: queue.SimpleQueue,
+        stop: threading.Event,
+    ) -> None:
         k = 0
         try:
             while True:
@@ -968,11 +1098,22 @@ class StrataRingModuleList(nn.Module):
                 if ev is None or stop.is_set():
                     return
                 ev.synchronize()
-                idx = self._disk_order[pos]
-                self._read_block(idx, self._staging[k])
+                ring = ring_ref()
+                if ring is None or stop.is_set():
+                    return
+                idx = ring._disk_order[pos]
+                staging = ring._staging[k]
+                handle = ring._handle_box[0]
+                runs = ring._disk_plans[idx].runs
+                n_disk = len(ring._disk_order)
+                del ring
+                if handle is None:
+                    return
+                StrataRingModuleList._read_block_runs(handle, idx, runs, staging)
+                del staging
                 staged.put((k, idx))
                 k ^= 1
-                pos = (pos + 1) % len(self._disk_order)
+                pos = (pos + 1) % n_disk
         except BaseException as exc:
             staged.put((k, exc))
 
@@ -986,11 +1127,19 @@ class StrataRingModuleList(nn.Module):
         self._staged: queue.SimpleQueue = queue.SimpleQueue()
         self._reader_stop = threading.Event()
         self._reader = threading.Thread(
-            target=self._reader_loop, args=(pos, self._free, self._staged, self._reader_stop), daemon=True
+            target=StrataRingModuleList._reader_loop,
+            args=(weakref.ref(self), pos, self._free, self._staged, self._reader_stop),
+            daemon=True,
         )
+        self._reader_ctl[0] = self._reader_stop
+        self._reader_ctl[1] = self._free
+        self._reader_ctl[2] = self._reader
         self._reader.start()
 
     def _stop_reader(self) -> None:
+        self._reader_ctl[0] = None
+        self._reader_ctl[1] = None
+        self._reader_ctl[2] = None
         if self._reader is None:
             return
         self._reader_stop.set()
@@ -1002,15 +1151,19 @@ class StrataRingModuleList(nn.Module):
             self._dma_stream.synchronize()
 
     def _take_staged(self, idx: int) -> int:
+        if self._reader is None:
+            self._start_reader(self._disk_order.index(idx))
         k, got = self._staged.get()
         if got != idx:
             if isinstance(got, BaseException):
+                self._stop_reader()
                 raise got
             # Out-of-order request (e.g. new patches invalidated a prefetched slot): restart reads at idx
             self._stop_reader()
             self._start_reader(self._disk_order.index(idx))
             k, got = self._staged.get()
             if isinstance(got, BaseException):
+                self._stop_reader()
                 raise got
         return k
 

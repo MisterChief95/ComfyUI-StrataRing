@@ -64,7 +64,9 @@ def _auto_pinned_blocks(
     n_disk = int(n * min(1.0, 0.8 * compute_ms / max(read_ms, 1e-6)))
     want = max(n - n_disk, min_blocks)
     # Two disk blocks cost as much RAM as their staging buffers
-    want = _cap_pinned_blocks(n if want >= n - 2 else want, n, ceiling_blocks, ram_cap_blocks)
+    if want >= n - 2 and min(ceiling_blocks, ram_cap_blocks) >= n:
+        want = n
+    want = _cap_pinned_blocks(want, n, ceiling_blocks, ram_cap_blocks)
     if want in (0, n) or _cap_pinned_blocks(cur, n, ceiling_blocks, ram_cap_blocks) != cur:
         return want
     return want if abs(want - cur) >= max(2, round(0.1 * n)) else cur
@@ -604,9 +606,19 @@ class StrataRingOffload:
             else:
                 per_ring_cache = -1.0  # auto_hybrid
 
+            if auto_pin:
+                # Apply the target picked at cleanup before any ensure_gpu_ready, shrinking rings first so growing
+                # ones can use the RAM they free; RAM may have filled up since, so cap by it again
+                free_ram = mm.get_free_memory(cpu)
+                pending = [(r, len(r) if r._target_pinned_blocks is None else r._target_pinned_blocks) for r in rings.values()]
+                for ring, target in sorted(pending, key=lambda p: p[1] > p[0].max_pinned_blocks):
+                    if target == ring.max_pinned_blocks:
+                        continue
+                    n, held = len(ring), ring.pinned_host_bytes
+                    ring.set_pinned_budget(_cap_pinned_blocks(target, n, n, _ram_cap_blocks(free_ram + held, ring.slab_bytes)))
+                    free_ram -= ring.pinned_host_bytes - held
+
             for attr, ring in rings.items():
-                if auto_pin:
-                    ring.set_pinned_budget(ring._target_pinned_blocks)
                 # In auto_hybrid with >1 ring, reserve space for the other rings' 2 slabs too
                 extra_other_rings_gb = sum(
                     2 * other.slab_bytes for a2, other in rings.items() if a2 != attr and not other._gpu_ready

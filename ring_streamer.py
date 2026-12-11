@@ -704,7 +704,8 @@ class StrataRingModuleList(nn.Module):
         pinned_idx = _compute_interleaved_resident_indices(self._n_layers, n_pinned)
         unbacked = 0
         other_shard = 0
-        for i in range(self._n_layers):
+        # Demote first, so each demoted slab is unmapped before promoted slabs and staging buffers are allocated
+        for i in sorted(range(self._n_layers), key=lambda i: i in pinned_idx):
             src = self._src.get(i)
             if src is None:
                 if i not in pinned_idx:
@@ -719,6 +720,7 @@ class StrataRingModuleList(nn.Module):
                     self._disk_file_ref = built[1]
                     self._disk_plans[i] = built[0]
                     self._host_slabs[i] = None
+                    self._bind_host_layer(i)
                     continue
                 if built is None:
                     unbacked += 1
@@ -1070,12 +1072,19 @@ class StrataRingModuleList(nn.Module):
             runs = built[0].runs
             # Unbuffered reads need a page-aligned buffer, not a pinned one; fault it in first or the read
             # measures page faults (~50% slower than into the reader's warm staging buffers)
-            buf = torch.frombuffer(mmap.mmap(-1, sum(r[1] for r in runs)), dtype=torch.uint8).zero_()
-            handle = _open_unbuffered(built[1])
+            nbytes = sum(r[1] for r in runs)
+            buf = mmap.mmap(-1, nbytes) if os.name == "nt" else mmap.mmap(-1, nbytes, flags=mmap.MAP_PRIVATE)
+            buf = torch.frombuffer(buf, dtype=torch.uint8).zero_()
+            try:
+                handle = _open_unbuffered(built[1])
+            except OSError:
+                return None  # e.g. no O_DIRECT on this filesystem: disk streaming can't work here either
             try:
                 t0 = time.perf_counter()
                 self._read_block_runs(handle, i, runs, buf)
                 self._probe_read_ms = (time.perf_counter() - t0) * 1000.0
+            except OSError:
+                return None
             finally:
                 _close_unbuffered(handle)
         return self._probe_read_ms

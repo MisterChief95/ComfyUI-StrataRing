@@ -820,6 +820,7 @@ def test_auto_pinned_blocks_rule() -> None:
     assert f(50, 33, 55, 100, 0, 50, 100) == 28  # 5 away: move
     assert f(50, 30, 55, 100, 0, 20, 100) == 20  # cur breaks the ceiling: move even when close
     assert f(50, 3, 200, 100, 0, 50, 100) == 0  # close, but 0 is always taken
+    assert f(50, 0, 50, 1000, 0, 49, 100) == 48  # 2 disk blocks, but the ceiling stops all pinned: no snap
     assert f(4, 4, 55, 100, 0, 4, 100) == 4  # tiny ring: 1 disk block snaps to all pinned
     assert f(4, 4, 55, 0, 0, 4, 100) == 0  # zero read time
     print("PASS: test_auto_pinned_blocks_rule")
@@ -846,7 +847,8 @@ def test_auto_pin_retier() -> None:
             y = _run_reference(ring, x, steps=2)
         assert torch.equal(y, y_ref), f"auto re-tier mismatch: {(y - y_ref).abs().max().item()}"
 
-    for start, target in ((0, 3), (None, 2)):
+    # Disk-tier, fully pinned (probe read), and partial -> partial with disjoint pinned sets ([1, 3, 5] -> [2, 4])
+    for start, target in ((0, 3), (None, 2), (3, 2)):
         blocks, f, path = _make_file_backed_blocks(ref_blocks)
         try:
             ring = StrataRingModuleList(blocks, device=device, enable_timing=True, max_pinned_blocks=start)
@@ -856,10 +858,10 @@ def test_auto_pin_retier() -> None:
             if start is None:
                 assert ring._probe_read_ms == read_ms and not ring._disk_read_ms
             else:
-                assert len(ring._disk_read_ms) >= 2 * 6  # plus the cross-step lookahead read
+                assert len(ring._disk_read_ms) >= 2 * (6 - start)  # plus the cross-step lookahead read
             ring._target_pinned_blocks = target
             ring.release_gpu()  # cleanup
-            assert ring.max_pinned_blocks == (6 if start is None else 0), "the target must not apply mid-cleanup"
+            assert ring.max_pinned_blocks == (6 if start is None else start), "the target must not apply mid-cleanup"
             load_and_run(ring)
             assert ring.max_pinned_blocks == target and len(ring._disk_plans) == 6 - target
             ring.release_disk_buffers()  # detach

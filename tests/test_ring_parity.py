@@ -943,12 +943,30 @@ def test_disk_residents() -> None:
         ring.ensure_gpu_ready(device=device, cache_vram_gb=cache_gb, disk_residents=True)  # fill patches in one pass
         assert resident_reads() == 3
         check(y_lora)
+
+        # Same resident count from the other tier must swap the resident set, not take the fast path
+        ring.set_pinned_budget(3)
+        ring.ensure_gpu_ready(device=device, cache_vram_gb=cache_gb, disk_residents=True)
+        disk_res = set(ring._resident_indices)
+        ring.ensure_gpu_ready(device=device, cache_vram_gb=cache_gb, disk_residents=False)
+        assert disk_res <= set(ring._disk_plans) and not ring._resident_indices & set(ring._disk_plans)
+        check(y_lora)
+
+        # A dying node model frees the VRAM it kept only while it still owns the ring
+        nodes_mod = import_module(f"{REPO_ROOT.name}.nodes")
+        owner: dict = {}
+        nodes_mod._RING_OWNERS[ring] = {}
+        nodes_mod._release_owned_rings({"blocks": ring}, owner)
+        assert ring._gpu_ready
+        nodes_mod._RING_OWNERS[ring] = owner
+        nodes_mod._release_owned_rings({"blocks": ring}, owner)
+        assert not ring._gpu_ready and ring._active_patch_fingerprint is None
         ring.release_all()
     finally:
         StrataRingModuleList._read_block_runs = orig_read
         f.close()
         os.remove(path)
-    print("PASS: test_disk_residents (read once per fill, patch without reload, exact 0.0 diff)")
+    print("PASS: test_disk_residents (read once per fill, patch without reload, tier swap, owner release, exact 0.0 diff)")
 
 
 if __name__ == "__main__":

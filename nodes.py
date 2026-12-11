@@ -37,6 +37,17 @@ _DM_RING_CACHE: "weakref.WeakKeyDictionary[nn.Module, dict[str, StrataRingModule
     weakref.WeakKeyDictionary()
 )
 
+# Ring -> state of the node clone whose patches and VRAM it holds
+_RING_OWNERS: "weakref.WeakKeyDictionary[StrataRingModuleList, dict[str, Any]]" = weakref.WeakKeyDictionary()
+
+
+def _release_owned_rings(rings: dict[str, StrataRingModuleList], owner: dict[str, Any]) -> None:
+    # The node's model is gone (bypassed, deleted or replaced) while it kept VRAM between prompts
+    for ring in rings.values():
+        if _RING_OWNERS.get(ring) is owner:
+            ring.release_disk_buffers()
+            ring.set_layer_patches(None, {})
+
 
 # System RAM left free when auto_pinned_ram sizes the pinned tier
 _AUTO_PIN_RAM_HEADROOM = 4 * 1024 ** 3
@@ -597,6 +608,11 @@ class StrataRingOffload:
             "t_start": 0.0,
             "patch_uuid": (m.patches_uuid, len(saved_patches)),
         }
+        for ring in rings.values():
+            _RING_OWNERS[ring] = state
+        if not free_vram_after_sampling:
+            # ComfyUI detaches a dying patcher with unpatch_all=False, which _on_detach ignores to keep VRAM
+            weakref.finalize(m, _release_owned_rings, rings, state).atexit = False
 
         def _prepare_rings(patcher: Any, device: Optional[torch.device] = None) -> None:
             dev = device if (device is not None and device.type == "cuda") else load_device
@@ -629,6 +645,16 @@ class StrataRingOffload:
                     free_ram -= ring.pinned_host_bytes - held
 
             for attr, ring in rings.items():
+                _RING_OWNERS[ring] = state
+                # Patches first, so a ring that is not GPU-ready fills its residents with them in one pass
+                if ring._active_patch_fingerprint != state["patch_uuid"] or ring._resident_patched_fingerprint != state["patch_uuid"]:
+                    max_lora_mb = 512.0
+                    compiled = (
+                        _compile_layer_patch_fns(attr, ring, saved_patches, dev, max_gpu_lora_mb=max_lora_mb)
+                        if saved_patches
+                        else {}
+                    )
+                    ring.set_layer_patches(state["patch_uuid"], compiled)
                 # In auto_hybrid with >1 ring, reserve space for the other rings' 2 slabs too
                 extra_other_rings_gb = sum(
                     2 * other.slab_bytes for a2, other in rings.items() if a2 != attr and not other._gpu_ready
@@ -641,14 +667,6 @@ class StrataRingOffload:
                     # VRAM kept between prompts: residents can come from disk, read once instead of pinned
                     disk_residents=not free_vram_after_sampling,
                 )
-                if ring._active_patch_fingerprint != state["patch_uuid"] or ring._resident_patched_fingerprint != state["patch_uuid"]:
-                    max_lora_mb = 512.0
-                    compiled = (
-                        _compile_layer_patch_fns(attr, ring, saved_patches, dev, max_gpu_lora_mb=max_lora_mb)
-                        if saved_patches
-                        else {}
-                    )
-                    ring.set_layer_patches(state["patch_uuid"], compiled)
 
         def _on_load(patcher: Any, device_to: Any, *args: Any, **kwargs: Any) -> None:
             dev = device_to if isinstance(device_to, torch.device) and device_to.type == "cuda" else load_device

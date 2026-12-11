@@ -897,8 +897,8 @@ class StrataRingModuleList(nn.Module):
             residents |= {tier[j] for j in _compute_interleaved_resident_indices(len(tier), k)}
         target_resident = len(residents)
 
-        # Fast path: already allocated with identical resident count
-        if self._gpu_ready and len(self._resident_indices) == target_resident:
+        # Fast path: already allocated with the same residents
+        if self._gpu_ready and self._resident_indices == residents:
             if self._disk_order and self._reader is None:
                 self._start_reader(0)
             return target_resident

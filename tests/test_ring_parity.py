@@ -801,6 +801,77 @@ def test_hardening() -> None:
     print("PASS: test_hardening (bounds/ASCII, clamp, dtype check, 0B side)")
 
 
+def test_auto_pinned_blocks_rule() -> None:
+    """The auto_pinned_ram decision: rule, ceiling and RAM caps, resident floor, hysteresis and 0/N edges."""
+    f = import_module(f"{REPO_ROOT.name}.nodes")._auto_pinned_blocks
+    # n, cur, compute_ms, read_ms, min_blocks, ceiling_blocks, ram_cap_blocks
+    assert f(50, 50, 55, 100, 0, 50, 100) == 28  # 22 disk blocks: 22 * 100 <= 0.8 * 50 * 55
+    assert f(50, 50, 200, 100, 0, 50, 100) == 0  # compute hides every read
+    assert f(50, 0, 1, 1000, 0, 50, 100) == 50  # 0 disk blocks hide: all pinned
+    assert f(50, 50, 98, 100, 0, 50, 100) == 11  # 39 disk blocks
+    assert f(50, 50, 50, 100, 0, 50, 100) == 30
+    assert f(50, 30, 50, 1000, 0, 50, 100) == 50  # only 2 disk blocks: snap to all pinned
+    assert f(50, 50, 55, 100, 0, 20, 100) == 20  # ceiling
+    assert f(50, 50, 55, 100, 0, 50, 12) == 10  # RAM cap minus 2 staging slabs
+    assert f(50, 50, 1, 1000, 0, 50, 49) == 47  # all pinned does not fit: RAM cap minus staging
+    assert f(50, 50, 55, 100, 33, 50, 100) == 33  # VRAM residents stay pinned
+    assert f(50, 50, 55, 100, 33, 50, 12) == 10  # the RAM cap wins over residents
+    assert f(50, 26, 55, 100, 0, 50, 100) == 26  # within max(2, 10% of 50) = 5: keep
+    assert f(50, 33, 55, 100, 0, 50, 100) == 28  # 5 away: move
+    assert f(50, 30, 55, 100, 0, 20, 100) == 20  # cur breaks the ceiling: move even when close
+    assert f(50, 3, 200, 100, 0, 50, 100) == 0  # close, but 0 is always taken
+    assert f(4, 4, 55, 100, 0, 4, 100) == 4  # tiny ring: 1 disk block snaps to all pinned
+    assert f(4, 4, 55, 0, 0, 4, 100) == 0  # zero read time
+    print("PASS: test_auto_pinned_blocks_rule")
+
+
+def test_auto_pin_retier() -> None:
+    """An auto target set after a run is applied before the next load (as `_prepare_rings` does), for a
+    disk-tier ring and for a fully pinned one (probe read), and kept across a detach."""
+    import os
+
+    torch.manual_seed(23)
+    device = torch.device("cuda")
+    dim = 1024
+    x = torch.randn(2, 16, dim, device=device, dtype=torch.bfloat16)
+    ref_blocks = nn.ModuleList([_ToyBlock(dim).to(torch.bfloat16) for _ in range(6)])
+    with torch.inference_mode():
+        y_ref = _run_reference(copy.deepcopy(ref_blocks).to(device), x, steps=2)
+
+    def load_and_run(ring) -> None:
+        ring.set_pinned_budget(ring._target_pinned_blocks)
+        ring.ensure_gpu_ready(device=device, cache_vram_gb=0.0, enable_timing=True)
+        ring.reset_stats()
+        with torch.inference_mode():
+            y = _run_reference(ring, x, steps=2)
+        assert torch.equal(y, y_ref), f"auto re-tier mismatch: {(y - y_ref).abs().max().item()}"
+
+    for start, target in ((0, 3), (None, 2)):
+        blocks, f, path = _make_file_backed_blocks(ref_blocks)
+        try:
+            ring = StrataRingModuleList(blocks, device=device, enable_timing=True, max_pinned_blocks=start)
+            load_and_run(ring)
+            compute_ms, read_ms = ring.auto_timings()
+            assert compute_ms > 0 and read_ms > 0
+            if start is None:
+                assert ring._probe_read_ms == read_ms and not ring._disk_read_ms
+            else:
+                assert len(ring._disk_read_ms) >= 2 * 6  # plus the cross-step lookahead read
+            ring._target_pinned_blocks = target
+            ring.release_gpu()  # cleanup
+            assert ring.max_pinned_blocks == (6 if start is None else 0), "the target must not apply mid-cleanup"
+            load_and_run(ring)
+            assert ring.max_pinned_blocks == target and len(ring._disk_plans) == 6 - target
+            ring.release_disk_buffers()  # detach
+            load_and_run(ring)
+            assert ring.max_pinned_blocks == target and len(ring._disk_plans) == 6 - target
+            ring.release_all()
+        finally:
+            f.close()
+            os.remove(path)
+    print("PASS: test_auto_pin_retier (disk-tier and all-pinned rings, kept across detach, exact 0.0 diff)")
+
+
 if __name__ == "__main__":
     t0 = time.perf_counter()
     test_pure_and_hybrid_parity_even_and_odd()
@@ -816,4 +887,6 @@ if __name__ == "__main__":
     test_disk_reader_error_recovery()
     test_rebind_and_release_disk_buffers()
     test_hardening()
+    test_auto_pinned_blocks_rule()
+    test_auto_pin_retier()
     print(f"ALL UNIT TESTS PASSED in {time.perf_counter() - t0:.2f}s")

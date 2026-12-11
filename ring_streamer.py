@@ -31,6 +31,7 @@ import gc
 import mmap
 import os
 import queue
+import statistics
 import threading
 import time
 import weakref
@@ -670,6 +671,8 @@ class StrataRingModuleList(nn.Module):
         self._step_count: int = 0
         self._comp_events: list[tuple[torch.cuda.Event, torch.cuda.Event]] = []
         self._dma_events: list[tuple[torch.cuda.Event, torch.cuda.Event]] = []
+        self._disk_read_ms: list[float] = []
+        self._probe_read_ms: Optional[float] = None
 
         # Stable per-block lazy proxies (zero DMA on list(self.blocks) / indexing)
         self._proxies: list[_RingBlockCallable] = [
@@ -957,6 +960,7 @@ class StrataRingModuleList(nn.Module):
         self._gpu_ready = False
         self._comp_events.clear()
         self._dma_events.clear()
+        self._disk_read_ms.clear()
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
@@ -1036,6 +1040,45 @@ class StrataRingModuleList(nn.Module):
         self._step_count = 0
         self._comp_events.clear()
         self._dma_events.clear()
+        self._disk_read_ms.clear()
+
+    @property
+    def pinned_host_bytes(self) -> int:
+        """Pinned host RAM held by this ring: RAM-tier slabs, disk staging and side buffers."""
+        return (
+            sum(s.numel() for s in self._host_slabs if s is not None)
+            + sum(s.numel() for s in self._staging)
+            + sum(p.side.numel() for p in self._disk_plans.values() if p.side is not None)
+        )
+
+    def auto_timings(self) -> Optional[tuple[float, float]]:
+        """Median compute and disk-read ms per block over the last run; None before a full step ran."""
+        if len(self._comp_events) < self._n_layers:
+            return None
+        torch.cuda.synchronize(self._device)
+        compute_ms = statistics.median(s.elapsed_time(e) for s, e in self._comp_events)
+        read_ms = statistics.median(self._disk_read_ms) if self._disk_read_ms else self.probe_disk_read_ms()
+        return None if read_ms is None else (compute_ms, read_ms)
+
+    def probe_disk_read_ms(self) -> Optional[float]:
+        """Time one unbuffered read of a file-backed block. Cached: a fully pinned ring never reads from disk."""
+        if self._probe_read_ms is None and self._src:
+            i = next(iter(self._src))
+            built = _build_disk_plan([(self._src[i][e.name], e) for e in self._entries])
+            if built is None:
+                return None
+            runs = built[0].runs
+            # Unbuffered reads need a page-aligned buffer, not a pinned one; fault it in first or the read
+            # measures page faults (~50% slower than into the reader's warm staging buffers)
+            buf = torch.frombuffer(mmap.mmap(-1, sum(r[1] for r in runs)), dtype=torch.uint8).zero_()
+            handle = _open_unbuffered(built[1])
+            try:
+                t0 = time.perf_counter()
+                self._read_block_runs(handle, i, runs, buf)
+                self._probe_read_ms = (time.perf_counter() - t0) * 1000.0
+            finally:
+                _close_unbuffered(handle)
+        return self._probe_read_ms
 
     def _enqueue_prefetch(self, slot: int, layer_idx: int) -> None:
         assert self._dma_stream is not None
@@ -1109,13 +1152,15 @@ class StrataRingModuleList(nn.Module):
                 del ring
                 if handle is None:
                     return
+                t0 = time.perf_counter()
                 StrataRingModuleList._read_block_runs(handle, idx, runs, staging)
+                read_ms = (time.perf_counter() - t0) * 1000.0
                 del staging
-                staged.put((k, idx))
+                staged.put((k, idx, read_ms))
                 k ^= 1
                 pos = (pos + 1) % n_disk
         except BaseException as exc:
-            staged.put((k, exc))
+            staged.put((k, exc, 0.0))
 
     def _start_reader(self, pos: int) -> None:
         """Read disk-tier blocks in stream order, from `_disk_order[pos]`, two blocks ahead of their H2D copies."""
@@ -1153,7 +1198,7 @@ class StrataRingModuleList(nn.Module):
     def _take_staged(self, idx: int) -> int:
         if self._reader is None:
             self._start_reader(self._disk_order.index(idx))
-        k, got = self._staged.get()
+        k, got, read_ms = self._staged.get()
         if got != idx:
             if isinstance(got, BaseException):
                 self._stop_reader()
@@ -1161,10 +1206,11 @@ class StrataRingModuleList(nn.Module):
             # Out-of-order request (e.g. new patches invalidated a prefetched slot): restart reads at idx
             self._stop_reader()
             self._start_reader(self._disk_order.index(idx))
-            k, got = self._staged.get()
+            k, got, read_ms = self._staged.get()
             if isinstance(got, BaseException):
                 self._stop_reader()
                 raise got
+        self._disk_read_ms.append(read_ms)
         return k
 
     def _apply_slot_patches(self, slot: int, layer_idx: int) -> None:

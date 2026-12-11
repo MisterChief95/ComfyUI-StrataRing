@@ -134,7 +134,10 @@ def _run(args: argparse.Namespace) -> None:
     m = patcher
     if args.mode == "strata":
         t0 = time.perf_counter()
-        m = nodes_mod.StrataRingOffload().apply(patcher, vram_cache_mode="pure_ring_min_vram", log_stats=True)[0]
+        m = nodes_mod.StrataRingOffload().apply(
+            patcher, vram_cache_mode=args.vram_mode, log_stats=True, disk_streaming=args.disk_gb is not None,
+            max_pinned_ram_gb=args.disk_gb or 0.0, auto_pinned_ram=args.auto_pin,
+        )[0]
         info["apply_s"] = round(time.perf_counter() - t0, 2)
         rings = nodes_mod._DM_RING_CACHE[dm]
         r = next(iter(rings.values()))
@@ -144,32 +147,36 @@ def _run(args: argparse.Namespace) -> None:
                     rss_after_pack_gb=gb(rss()))
         dm = m.model.diffusion_model
 
-    torch.cuda.reset_peak_memory_stats()
-    mm.load_models_gpu([m])
-    m.pre_run()
-    with torch.inference_mode():
-        out = {k: v.float().cpu() for k, v in call().items()}  # warm-up (also first-call pack/compile)
-        for ring in rings.values():
-            info["quant_patch_fns"] = sum(e.quant is not None for v in ring._layer_patch_fns.values() for e, _ in v)
-            info["plain_patch_fns"] = sum(e.quant is None for v in ring._layer_patch_fns.values() for e, _ in v)
-            assert info["quant_patch_fns"] + info["plain_patch_fns"] == info.get("lora_block_keys", 0), \
-                "LoRA patches did not all reach the streamed blocks"
-            ring.reset_stats()
-        torch.cuda.synchronize()
-        times = []
-        for _ in range(args.steps):
-            t0 = time.perf_counter()
-            again = call()
+    # Several runs let auto_pinned_ram decide after run 1 and apply from run 2; output and stats are the last run's
+    for _ in range(args.runs):
+        torch.cuda.reset_peak_memory_stats()
+        mm.load_models_gpu([m])
+        m.pre_run()
+        with torch.inference_mode():
+            out = {k: v.float().cpu() for k, v in call().items()}  # warm-up (also first-call pack/compile)
+            for ring in rings.values():
+                info["quant_patch_fns"] = sum(e.quant is not None for v in ring._layer_patch_fns.values() for e, _ in v)
+                info["plain_patch_fns"] = sum(e.quant is None for v in ring._layer_patch_fns.values() for e, _ in v)
+                assert info["quant_patch_fns"] + info["plain_patch_fns"] == info.get("lora_block_keys", 0), \
+                    "LoRA patches did not all reach the streamed blocks"
+                ring.reset_stats()
             torch.cuda.synchronize()
-            times.append(time.perf_counter() - t0)
-        info["deterministic"] = all(torch.equal(out[k], again[k].float().cpu()) for k in out)
-    info["step_s"] = [round(x, 3) for x in times]
-    info["vram_peak_alloc_gb"] = gb(torch.cuda.max_memory_allocated())
-    info["device_used_gb"] = gb(total - torch.cuda.mem_get_info()[0])  # whole card, includes other processes
-    for attr, ring in rings.items():
-        st = ring.get_stats(sum(times))
-        info[f"stats.{attr}"] = {k: st[k] for k in ("ring_vram_mb", "avg_dma_ms", "avg_compute_ms", "hidden_dma_pct", "resident_blocks")}
-    m.cleanup()
+            times = []
+            for _ in range(args.steps):
+                t0 = time.perf_counter()
+                again = call()
+                torch.cuda.synchronize()
+                times.append(time.perf_counter() - t0)
+            info["deterministic"] = all(torch.equal(out[k], again[k].float().cpu()) for k in out)
+        info["step_s"] = [round(x, 3) for x in times]
+        info["vram_peak_alloc_gb"] = gb(torch.cuda.max_memory_allocated())
+        info["device_used_gb"] = gb(total - torch.cuda.mem_get_info()[0])  # whole card, includes other processes
+        for attr, ring in rings.items():
+            st = ring.get_stats(sum(times))
+            info[f"stats.{attr}"] = {k: st[k] for k in ("ring_vram_mb", "avg_dma_ms", "avg_compute_ms", "hidden_dma_pct", "resident_blocks")}
+        m.cleanup()
+        info.setdefault("run_step_s", []).append(info["step_s"])
+        info["pinned_blocks"] = [r.max_pinned_blocks for r in rings.values()]
     if rings:
         before_priv = private()
         before_rss = rss()
@@ -206,6 +213,10 @@ if __name__ == "__main__":
     r.add_argument("--frames", type=int, default=1, help="latent frames (video models)")
     r.add_argument("--steps", type=int, default=1, help="timed forwards after one warm-up")
     r.add_argument("--seed", type=int, default=0)
+    r.add_argument("--vram-mode", default="pure_ring_min_vram", choices=("auto_hybrid", "pure_ring_min_vram"))
+    r.add_argument("--disk-gb", type=float, help="disk_streaming with this max_pinned_ram_gb")
+    r.add_argument("--auto-pin", action="store_true", help="auto_pinned_ram (needs --disk-gb; 0 = no ceiling)")
+    r.add_argument("--runs", type=int, default=1, help="load/sample/cleanup cycles")
     r.add_argument("--out", default=str(Path(tempfile.gettempdir()) / "strata_e2e"))
     c = sub.add_parser("compare")
     c.add_argument("a")

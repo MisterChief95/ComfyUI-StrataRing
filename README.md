@@ -98,6 +98,7 @@ Insert **`StrataRing Offload (Zero-Stall BF16)`** (`model_patches/memory`) **aft
 | `vram_headroom_gb` | `2.5` | VRAM kept free for activations, attention, and VAE in `auto_hybrid` mode. |
 | `free_vram_after_sampling` | `True` | Frees GPU ring slabs immediately after `KSampler` finishes so VAE decode gets maximum VRAM. Pinned host slabs remain warm in CPU RAM (`0.00 s` repack on the next prompt). |
 | `log_stats` | `True` | Prints a 1-line summary (`hidden_dma_pct`, compute vs DMA ms, resident blocks, ring VRAM) after sampling. |
+| `auto_pinned_ram` | `False` | With `disk_streaming`: after each run, pins only as many blocks as needed to hide disk reads behind compute, within `max_pinned_ram_gb` (`0` = no ceiling) and free RAM. The first run pins up to the ceiling; the new layout applies from the next run. |
 
 ### Supported Model Families
 

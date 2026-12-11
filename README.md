@@ -96,7 +96,7 @@ Insert **`StrataRing Offload (Zero-Stall BF16)`** (`model_patches/memory`) **aft
 | `vram_cache_mode` | `auto_hybrid` | `auto_hybrid` pins interleaved blocks in spare VRAM above headroom; `pure_ring_min_vram` strictly uses 2 GPU slabs (lowest VRAM, ideal for 6–8 GB cards); `manual_gb` pins up to `manual_cache_gb`. |
 | `manual_cache_gb` | `0.0` | Extra VRAM budget (GB) for interleaved resident blocks when `vram_cache_mode = manual_gb`. |
 | `vram_headroom_gb` | `2.5` | VRAM kept free for activations, attention, and VAE in `auto_hybrid` mode. |
-| `free_vram_after_sampling` | `True` | Frees GPU ring slabs immediately after `KSampler` finishes so VAE decode gets maximum VRAM. Pinned host slabs remain warm in CPU RAM (`0.00 s` repack on the next prompt). Off: VRAM-resident blocks stay between prompts, and with `disk_streaming` they are read from the checkpoint instead of pinned, so `auto_pinned_ram` pins only streamed blocks. Every workflow branch using that model must then go through StrataRing. |
+| `free_vram_after_sampling` | `True` | Frees GPU ring slabs immediately after `KSampler` finishes so VAE decode gets maximum VRAM. Pinned host slabs remain warm in CPU RAM (`0.00 s` repack on the next prompt). |
 | `log_stats` | `True` | Prints a 1-line summary (`hidden_dma_pct`, compute vs DMA ms, resident blocks, ring VRAM) after sampling. |
 | `auto_pinned_ram` | `False` | With `disk_streaming`: after each run, pins only as many blocks as needed to hide disk reads behind compute, within `max_pinned_ram_gb` (`0` = no ceiling) and free RAM. The first run pins up to the ceiling; the new layout applies from the next run. |
 

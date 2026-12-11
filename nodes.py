@@ -37,17 +37,6 @@ _DM_RING_CACHE: "weakref.WeakKeyDictionary[nn.Module, dict[str, StrataRingModule
     weakref.WeakKeyDictionary()
 )
 
-# Ring -> state of the node clone whose patches and VRAM it holds
-_RING_OWNERS: "weakref.WeakKeyDictionary[StrataRingModuleList, dict[str, Any]]" = weakref.WeakKeyDictionary()
-
-
-def _release_owned_rings(rings: dict[str, StrataRingModuleList], owner: dict[str, Any]) -> None:
-    # The node's model is gone (bypassed, deleted or replaced) while it kept VRAM between prompts
-    for ring in rings.values():
-        if _RING_OWNERS.get(ring) is owner:
-            ring.release_disk_buffers()
-            ring.set_layer_patches(None, {})
-
 
 # System RAM left free when auto_pinned_ram sizes the pinned tier
 _AUTO_PIN_RAM_HEADROOM = 4 * 1024 ** 3
@@ -65,24 +54,15 @@ def _cap_pinned_blocks(k: int, n: int, ceiling_blocks: int, ram_cap_blocks: int)
 
 
 def _auto_pinned_blocks(
-    n: int,
-    cur: int,
-    compute_ms: float,
-    read_ms: float,
-    residents: int,
-    ceiling_blocks: int,
-    ram_cap_blocks: int,
-    *,
-    disk_residents: bool = False,
+    n: int, cur: int, compute_ms: float, read_ms: float, min_blocks: int, ceiling_blocks: int, ram_cap_blocks: int
 ) -> int:
-    """Pin the fewest blocks whose disk reads still hide behind compute: streamed_disk_blocks * read <= 0.8 * n * compute.
+    """Pin the fewest blocks whose disk reads still hide behind compute: disk_blocks * read <= 0.8 * n * compute.
 
-    VRAM residents are filled from pinned RAM, so they stay pinned, unless `disk_residents` lets them be read from
-    disk (then they need no pins at all). The RAM caps win over both.
+    `min_blocks` keeps the VRAM residents (drawn from the pinned tier) pinned; the RAM caps win over it.
     Moves less than max(2, 10% of n) are skipped unless they reach 0 or n, or `cur` breaks a cap.
     """
     n_disk = int(n * min(1.0, 0.8 * compute_ms / max(read_ms, 1e-6)))
-    want = max(0, n - residents - n_disk) if disk_residents else max(n - n_disk, residents)
+    want = max(n - n_disk, min_blocks)
     # Two disk blocks cost as much RAM as their staging buffers
     if want >= n - 2 and min(ceiling_blocks, ram_cap_blocks) >= n:
         want = n
@@ -493,8 +473,7 @@ class StrataRingOffload:
                         "default": True,
                         "tooltip": (
                             "Release GPU ring slabs right after KSampler finishes so VAE decode has maximum free VRAM. "
-                            "Pinned host slabs stay warm in CPU RAM (0.00s repack on next prompt). Off: VRAM blocks "
-                            "stay between prompts, and with disk_streaming they can be read from disk instead of pinned."
+                            "Pinned host slabs stay warm in CPU RAM (0.00s repack on next prompt)."
                         ),
                     },
                 ),
@@ -608,11 +587,6 @@ class StrataRingOffload:
             "t_start": 0.0,
             "patch_uuid": (m.patches_uuid, len(saved_patches)),
         }
-        for ring in rings.values():
-            _RING_OWNERS[ring] = state
-        if not free_vram_after_sampling:
-            # ComfyUI detaches a dying patcher with unpatch_all=False, which _on_detach ignores to keep VRAM
-            weakref.finalize(m, _release_owned_rings, rings, state).atexit = False
 
         def _prepare_rings(patcher: Any, device: Optional[torch.device] = None) -> None:
             dev = device if (device is not None and device.type == "cuda") else load_device
@@ -645,16 +619,6 @@ class StrataRingOffload:
                     free_ram -= ring.pinned_host_bytes - held
 
             for attr, ring in rings.items():
-                _RING_OWNERS[ring] = state
-                # Patches first, so a ring that is not GPU-ready fills its residents with them in one pass
-                if ring._active_patch_fingerprint != state["patch_uuid"] or ring._resident_patched_fingerprint != state["patch_uuid"]:
-                    max_lora_mb = 512.0
-                    compiled = (
-                        _compile_layer_patch_fns(attr, ring, saved_patches, dev, max_gpu_lora_mb=max_lora_mb)
-                        if saved_patches
-                        else {}
-                    )
-                    ring.set_layer_patches(state["patch_uuid"], compiled)
                 # In auto_hybrid with >1 ring, reserve space for the other rings' 2 slabs too
                 extra_other_rings_gb = sum(
                     2 * other.slab_bytes for a2, other in rings.items() if a2 != attr and not other._gpu_ready
@@ -664,9 +628,15 @@ class StrataRingOffload:
                     cache_vram_gb=per_ring_cache,
                     vram_headroom_gb=float(vram_headroom_gb) + extra_other_rings_gb,
                     enable_timing=bool(log_stats or auto_pin),
-                    # VRAM kept between prompts: residents can come from disk, read once instead of pinned
-                    disk_residents=not free_vram_after_sampling,
                 )
+                if ring._active_patch_fingerprint != state["patch_uuid"] or ring._resident_patched_fingerprint != state["patch_uuid"]:
+                    max_lora_mb = 512.0
+                    compiled = (
+                        _compile_layer_patch_fns(attr, ring, saved_patches, dev, max_gpu_lora_mb=max_lora_mb)
+                        if saved_patches
+                        else {}
+                    )
+                    ring.set_layer_patches(state["patch_uuid"], compiled)
 
         def _on_load(patcher: Any, device_to: Any, *args: Any, **kwargs: Any) -> None:
             dev = device_to if isinstance(device_to, torch.device) and device_to.type == "cuda" else load_device
@@ -700,9 +670,8 @@ class StrataRingOffload:
             state["t_start"] = 0.0
             if free_vram_after_sampling:
                 for ring in rings.values():
-                    # Release first: clearing patches on a live ring would reload every patched resident
-                    ring.release_gpu()
                     ring.set_layer_patches(None, {})
+                    ring.release_gpu()
             else:
                 for ring in rings.values():
                     ring.rebind_streamed_to_host()
@@ -724,7 +693,6 @@ class StrataRingOffload:
                         len(ring._resident_indices),
                         n if ceiling is None else ceiling // slab,
                         _ram_cap_blocks(free_ram + held, slab),
-                        disk_residents=not free_vram_after_sampling,
                     )
                     if target != ring.max_pinned_blocks:
                         ring._target_pinned_blocks = target
@@ -744,13 +712,9 @@ class StrataRingOffload:
                 type(dm).__name__,
                 len(rings),
             )
-            # load_models_gpu re-attaches an already loaded model with unpatch_all=False on every prompt; real unloads
-            # pass True. Keep VRAM (and patches) through a re-attach when asked to, or every prompt re-reads disk residents
-            if not unpatch_all and not free_vram_after_sampling:
-                return
             for ring in rings.values():
-                ring.release_disk_buffers()
                 ring.set_layer_patches(None, {})
+                ring.release_disk_buffers()
 
         # Replace any prior StrataRing callbacks cleanly on this clone
         for cb_type in (

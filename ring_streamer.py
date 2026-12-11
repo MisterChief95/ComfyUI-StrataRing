@@ -648,6 +648,7 @@ class StrataRingModuleList(nn.Module):
         self._dev_slabs: list[torch.Tensor] = []
         self._resident_indices: set[int] = set()
         self._resident_slabs: dict[int, torch.Tensor] = {}
+        self._resident_dirty: set[int] = set()  # residents currently holding patched weights
         self._slot_bindings: list[list[torch.Tensor]] = []
         self._stream_order: list[int] = list(range(self._n_layers))
         self._stream_pos: dict[int, int] = {i: i for i in range(self._n_layers)}
@@ -829,6 +830,7 @@ class StrataRingModuleList(nn.Module):
         cache_vram_gb: float = 0.0,
         vram_headroom_gb: float = 2.5,
         enable_timing: Optional[bool] = None,
+        disk_residents: bool = False,
     ) -> int:
         """Allocate the 2-slot GPU ring arena and optional interleaved resident slabs.
 
@@ -840,6 +842,8 @@ class StrataRingModuleList(nn.Module):
                 `< 0`  -> auto-hybrid: use spare free VRAM above `2 * slab + vram_headroom_gb`.
             vram_headroom_gb: VRAM reserved for activations, attention, and VAE in auto mode.
             enable_timing: Optional override for CUDA event profiling.
+            disk_residents: Keep disk-tier blocks in VRAM too, read from the checkpoint on every fill, and prefer
+                them over pinned blocks, whose RAM is then left to streamed blocks.
 
         Returns:
             Number of GPU-resident blocks allocated.
@@ -885,9 +889,13 @@ class StrataRingModuleList(nn.Module):
             safe_budget = min(budget_bytes, max_safe_spare)
             target_resident = min(self._n_layers, int(safe_budget // self.slab_bytes))
 
-        # Disk-tier blocks are never VRAM-resident: residents come from the pinned RAM tier
         ram_tier = [i for i in range(self._n_layers) if i not in self._disk_plans]
-        target_resident = min(target_resident, len(ram_tier))
+        disk_tier = [i for i in range(self._n_layers) if i in self._disk_plans]
+        residents: set[int] = set()
+        for tier in (disk_tier, ram_tier) if disk_residents else (ram_tier,):
+            k = min(target_resident - len(residents), len(tier))
+            residents |= {tier[j] for j in _compute_interleaved_resident_indices(len(tier), k)}
+        target_resident = len(residents)
 
         # Fast path: already allocated with identical resident count
         if self._gpu_ready and len(self._resident_indices) == target_resident:
@@ -899,7 +907,7 @@ class StrataRingModuleList(nn.Module):
         if self._gpu_ready:
             self.release_gpu()
 
-        self._resident_indices = {ram_tier[j] for j in _compute_interleaved_resident_indices(len(ram_tier), target_resident)}
+        self._resident_indices = residents
         self._stream_order = [i for i in range(self._n_layers) if i not in self._resident_indices]
         self._stream_pos = {idx: k for k, idx in enumerate(self._stream_order)}
 
@@ -911,13 +919,15 @@ class StrataRingModuleList(nn.Module):
         ]
         self._slot_bindings = [self._slab_binding(slab) for slab in self._dev_slabs]
 
-        # Allocate and populate interleaved resident GPU slabs
+        # Allocate and populate interleaved resident GPU slabs, with active patches, before the reader starts
         self._resident_slabs = {}
         for idx in sorted(self._resident_indices):
             r_slab = torch.empty(self.slab_bytes, dtype=torch.uint8, device=self._device)
-            r_slab.copy_(self._host_slabs[idx], non_blocking=False)
             self._resident_slabs[idx] = r_slab
+            self._load_resident_base(idx)
+            self._patch_resident(idx)
             self._bind_layer(idx, self._slab_binding(r_slab))
+        self._resident_patched_fingerprint = self._active_patch_fingerprint
 
         self._dma_stream = torch.cuda.Stream(device=self._device)
         self._dma_done = [torch.cuda.Event() for _ in range(max(n_slots, 1))]
@@ -926,15 +936,9 @@ class StrataRingModuleList(nn.Module):
         self._slot_patched = [False] * max(n_slots, 1)
         self._start_slot = 0
         self._initialized_events = False
-        self._resident_patched_fingerprint = None
         self._gpu_ready = True
         self._disk_order = [i for i in self._stream_order if i in self._disk_plans]
         self._start_reader(0)
-
-        # Re-apply active patches to freshly allocated resident slabs if any
-        if self._layer_patch_fns:
-            self._sync_resident_patches()
-
         return len(self._resident_indices)
 
     def release_gpu(self) -> None:
@@ -949,6 +953,7 @@ class StrataRingModuleList(nn.Module):
         self._dev_slabs = []
         self._slot_bindings = []
         self._resident_slabs.clear()
+        self._resident_dirty.clear()
         self._bind_host()
         self._resident_indices.clear()
         self._dma_done = []
@@ -1025,18 +1030,38 @@ class StrataRingModuleList(nn.Module):
             self._sync_resident_patches()
 
     def _sync_resident_patches(self) -> None:
-        """Refresh GPU-resident blocks from immutable base host slabs + active patches."""
-        if not self._resident_slabs:
-            self._resident_patched_fingerprint = self._active_patch_fingerprint
-            return
-        with torch.inference_mode():
-            for idx, r_slab in self._resident_slabs.items():
-                r_slab.copy_(self._host_slabs[idx], non_blocking=False)
-                patch_list = self._layer_patch_fns.get(idx)
-                if patch_list:
-                    for entry, fn in patch_list:
-                        fn(_materialize_entry_view(r_slab, entry))
+        """Bring GPU-resident blocks to base weights + active patches, reloading only blocks a patch changed."""
+        todo = [i for i in sorted(self._resident_slabs) if i in self._resident_dirty or i in self._layer_patch_fns]
+        if any(i in self._disk_plans and i in self._resident_dirty for i in todo):
+            self._stop_reader()  # disk residents reload through its staging buffer; it restarts on the next read
+        for idx in todo:
+            if idx in self._resident_dirty:
+                self._load_resident_base(idx)
+            self._patch_resident(idx)
         self._resident_patched_fingerprint = self._active_patch_fingerprint
+
+    def _load_resident_base(self, idx: int) -> None:
+        """Copy block `idx`'s base weights into its resident slab; a disk block is read through staging buffer 0,
+        so the reader must be stopped."""
+        r_slab = self._resident_slabs[idx]
+        plan = self._disk_plans.get(idx)
+        if plan is None:
+            r_slab.copy_(self._host_slabs[idx], non_blocking=False)
+        else:
+            self._read_block_runs(self._disk_handle, idx, plan.runs, self._staging[0])
+            self._copy_staged(r_slab, plan, self._staging[0])
+            torch.cuda.current_stream(self._device).synchronize()  # before the next read reuses staging 0
+        self._resident_dirty.discard(idx)
+
+    def _patch_resident(self, idx: int) -> None:
+        patch_list = self._layer_patch_fns.get(idx)
+        if not patch_list:
+            return
+        r_slab = self._resident_slabs[idx]
+        with torch.inference_mode():
+            for entry, fn in patch_list:
+                fn(_materialize_entry_view(r_slab, entry))
+        self._resident_dirty.add(idx)
 
     def reset_stats(self) -> None:
         self._step_count = 0
@@ -1116,15 +1141,18 @@ class StrataRingModuleList(nn.Module):
             return
         plan = self._disk_plans[layer_idx]
         k = self._take_staged(layer_idx)
-        staging = self._staging[k]
-        for s_off, d_off, n in plan.parts:
-            dst[d_off : d_off + n].copy_(staging[s_off : s_off + n], non_blocking=True)
-        for s_off, d_off, n in plan.side_parts:
-            dst[d_off : d_off + n].copy_(plan.side[s_off : s_off + n], non_blocking=True)
+        self._copy_staged(dst, plan, self._staging[k])
         # The reader may refill staging k only after these copies have run
         freed = torch.cuda.Event()
         freed.record()
         self._free[k].put(freed)
+
+    @staticmethod
+    def _copy_staged(dst: torch.Tensor, plan: _DiskPlan, staging: torch.Tensor) -> None:
+        for s_off, d_off, n in plan.parts:
+            dst[d_off : d_off + n].copy_(staging[s_off : s_off + n], non_blocking=True)
+        for s_off, d_off, n in plan.side_parts:
+            dst[d_off : d_off + n].copy_(plan.side[s_off : s_off + n], non_blocking=True)
 
     @staticmethod
     def _read_block_runs(handle: int, idx: int, runs: list[tuple[int, int, int]], staging: torch.Tensor) -> None:

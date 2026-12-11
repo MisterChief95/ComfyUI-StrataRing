@@ -823,6 +823,9 @@ def test_auto_pinned_blocks_rule() -> None:
     assert f(50, 0, 50, 1000, 0, 49, 100) == 48  # 2 disk blocks, but the ceiling stops all pinned: no snap
     assert f(4, 4, 55, 100, 0, 4, 100) == 4  # tiny ring: 1 disk block snaps to all pinned
     assert f(4, 4, 55, 0, 0, 4, 100) == 0  # zero read time
+    assert f(50, 50, 55, 100, 50, 50, 100, disk_residents=True) == 0  # every block in VRAM: no pins needed
+    assert f(50, 50, 55, 100, 20, 50, 100, disk_residents=True) == 8  # 30 streamed, 22 of them from disk
+    assert f(50, 50, 1, 1000, 20, 50, 100, disk_residents=True) == 30  # nothing hides: pin every streamed block
     print("PASS: test_auto_pinned_blocks_rule")
 
 
@@ -874,6 +877,80 @@ def test_auto_pin_retier() -> None:
     print("PASS: test_auto_pin_retier (disk-tier and all-pinned rings, kept across detach, exact 0.0 diff)")
 
 
+def test_disk_residents() -> None:
+    """VRAM residents filled from the checkpoint (no pinned RAM): bit-exact, read once per fill, patched without
+    a reload, and reloaded only when a patch is removed; clearing patches after release reads nothing."""
+    import os
+
+    torch.manual_seed(29)
+    device = torch.device("cuda")
+    dim, n = 1024, 6
+    x = torch.randn(2, 16, dim, device=device, dtype=torch.bfloat16)
+    ref_blocks = nn.ModuleList([_ToyBlock(dim).to(torch.bfloat16) for _ in range(n)])
+    ref_lora = copy.deepcopy(ref_blocks).to(device)
+    deltas = {}
+    for i in range(n):
+        d = torch.randn(2 * dim, dim, device=device) * 0.01
+        deltas[i] = d
+        with torch.inference_mode():
+            w = ref_lora[i].fc1.weight.data
+            w.copy_((w.float() + d).to(w.dtype))
+    with torch.inference_mode():
+        y_ref = _run_reference(copy.deepcopy(ref_blocks).to(device), x, steps=2)
+        y_lora = _run_reference(ref_lora, x, steps=2)
+
+    def mk(d):
+        return lambda w: w.copy_((w.float() + d).to(w.dtype))
+
+    lora = {i: [("fc1.weight", mk(d))] for i, d in deltas.items()}
+    reads: list[int] = []
+    orig_read = StrataRingModuleList._read_block_runs
+
+    def counting_read(handle, idx, runs, staging):
+        reads.append(idx)
+        return orig_read(handle, idx, runs, staging)
+
+    def resident_reads() -> int:
+        n_reads = sum(i in ring._resident_indices for i in reads)
+        reads.clear()
+        return n_reads
+
+    def check(y_want) -> None:
+        with torch.inference_mode():
+            y = _run_reference(ring, x, steps=2)
+        assert torch.equal(y, y_want), f"disk resident mismatch: {(y - y_want).abs().max().item()}"
+
+    blocks, f, path = _make_file_backed_blocks(ref_blocks)
+    StrataRingModuleList._read_block_runs = staticmethod(counting_read)
+    try:
+        ring = StrataRingModuleList(blocks, device=device, enable_timing=False, max_pinned_blocks=0)
+        cache_gb = (3 * ring.slab_bytes + 4096) / (1024 ** 3)
+        assert ring.ensure_gpu_ready(device=device, cache_vram_gb=cache_gb, disk_residents=True) == 3
+        assert all(i in ring._disk_plans for i in ring._resident_indices) and all(s is None for s in ring._host_slabs)
+        assert resident_reads() == 3
+        check(y_ref)
+        ring.set_layer_patches("lora", lora)  # clean residents: patch in place
+        assert resident_reads() == 0
+        check(y_lora)
+        ring.set_layer_patches("base", {})  # patched residents: reload base
+        assert resident_reads() == 3
+        check(y_ref)
+        ring.set_layer_patches("lora", lora)
+        ring.release_gpu()  # cleanup: release, then clear patches
+        ring.set_layer_patches(None, {})
+        assert resident_reads() == 0
+        ring.set_layer_patches("lora", lora)
+        ring.ensure_gpu_ready(device=device, cache_vram_gb=cache_gb, disk_residents=True)  # fill patches in one pass
+        assert resident_reads() == 3
+        check(y_lora)
+        ring.release_all()
+    finally:
+        StrataRingModuleList._read_block_runs = orig_read
+        f.close()
+        os.remove(path)
+    print("PASS: test_disk_residents (read once per fill, patch without reload, exact 0.0 diff)")
+
+
 if __name__ == "__main__":
     t0 = time.perf_counter()
     test_pure_and_hybrid_parity_even_and_odd()
@@ -891,4 +968,5 @@ if __name__ == "__main__":
     test_hardening()
     test_auto_pinned_blocks_rule()
     test_auto_pin_retier()
+    test_disk_residents()
     print(f"ALL UNIT TESTS PASSED in {time.perf_counter() - t0:.2f}s")

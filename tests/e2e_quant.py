@@ -136,7 +136,7 @@ def _run(args: argparse.Namespace) -> None:
         t0 = time.perf_counter()
         m = nodes_mod.StrataRingOffload().apply(
             patcher, vram_cache_mode=args.vram_mode, log_stats=True, disk_streaming=args.disk_gb is not None,
-            max_pinned_ram_gb=args.disk_gb or 0.0, auto_pinned_ram=args.auto_pin,
+            max_pinned_ram_gb=args.disk_gb or 0.0,
         )[0]
         info["apply_s"] = round(time.perf_counter() - t0, 2)
         rings = nodes_mod._DM_RING_CACHE[dm]
@@ -147,7 +147,7 @@ def _run(args: argparse.Namespace) -> None:
                     rss_after_pack_gb=gb(rss()))
         dm = m.model.diffusion_model
 
-    # Several runs let auto_pinned_ram decide after run 1 and apply from run 2; output and stats are the last run's
+    # Output and stats are the last run's
     for _ in range(args.runs):
         torch.cuda.reset_peak_memory_stats()
         mm.load_models_gpu([m])
@@ -216,7 +216,6 @@ if __name__ == "__main__":
     r.add_argument("--seed", type=int, default=0)
     r.add_argument("--vram-mode", default="pure_ring_min_vram", choices=("auto_hybrid", "pure_ring_min_vram"))
     r.add_argument("--disk-gb", type=float, help="disk_streaming with this max_pinned_ram_gb")
-    r.add_argument("--auto-pin", action="store_true", help="auto_pinned_ram (needs --disk-gb; 0 = no ceiling)")
     r.add_argument("--runs", type=int, default=1, help="load/sample/cleanup cycles")
     r.add_argument("--out", default=str(Path(tempfile.gettempdir()) / "strata_e2e"))
     c = sub.add_parser("compare")

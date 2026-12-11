@@ -38,70 +38,23 @@ _DM_RING_CACHE: "weakref.WeakKeyDictionary[nn.Module, dict[str, StrataRingModule
 )
 
 
-# System RAM left free when auto_pinned_ram sizes the pinned tier
-_AUTO_PIN_RAM_HEADROOM = 4 * 1024 ** 3
-
-
-def _ram_cap_blocks(available_bytes: int, slab_bytes: int) -> int:
-    return max(0, (available_bytes - _AUTO_PIN_RAM_HEADROOM) // slab_bytes)
-
-
-def _cap_pinned_blocks(k: int, n: int, ceiling_blocks: int, ram_cap_blocks: int) -> int:
-    if k >= n and min(ceiling_blocks, ram_cap_blocks) >= n:
-        return n
-    # Streaming from disk also pins two staging buffers of about one block each
-    return max(0, min(k, ceiling_blocks, ram_cap_blocks - 2))
-
-
-def _auto_pinned_blocks(
-    n: int, cur: int, compute_ms: float, read_ms: float, min_blocks: int, ceiling_blocks: int, ram_cap_blocks: int
-) -> int:
-    """Pin the fewest blocks whose disk reads still hide behind compute: disk_blocks * read <= 0.8 * n * compute.
-
-    `min_blocks` keeps the VRAM residents (drawn from the pinned tier) pinned; the RAM caps win over it.
-    Moves less than max(2, 10% of n) are skipped unless they reach 0 or n, or `cur` breaks a cap.
-    """
-    n_disk = int(n * min(1.0, 0.8 * compute_ms / max(read_ms, 1e-6)))
-    want = max(n - n_disk, min_blocks)
-    # Two disk blocks cost as much RAM as their staging buffers
-    if want >= n - 2 and min(ceiling_blocks, ram_cap_blocks) >= n:
-        want = n
-    want = _cap_pinned_blocks(want, n, ceiling_blocks, ram_cap_blocks)
-    if want in (0, n) or _cap_pinned_blocks(cur, n, ceiling_blocks, ram_cap_blocks) != cur:
-        return want
-    return want if abs(want - cur) >= max(2, round(0.1 * n)) else cur
-
-
 def _discover_or_attach_rings(
     dm: nn.Module,
     device: torch.device,
     max_pinned_ram_gb: Optional[float] = None,
-    free_ram: Optional[int] = None,
 ) -> dict[str, StrataRingModuleList]:
     """Find or pack all qualifying homogeneous DiT ModuleLists on `diffusion_model`.
 
     With `max_pinned_ram_gb` set, blocks beyond that pinned-RAM budget stream from the checkpoint file.
-    With `free_ram` set (auto_pinned_ram), the budget is a ceiling (None: no ceiling), also capped by free
-    RAM, and an already packed ring keeps the target picked after its last run.
     Already packed rings are re-tiered when the budget changes.
     """
     rings: dict[str, StrataRingModuleList] = {}
     budget = None if max_pinned_ram_gb is None else int(max_pinned_ram_gb * (1024 ** 3))
-
-    def pinned_blocks(n: int, slab_bytes: int, held: int, target: Optional[int]) -> Optional[int]:
-        if free_ram is None:
-            return None if budget is None else budget // slab_bytes
-        ceiling = n if budget is None else budget // slab_bytes
-        k = ceiling if target is None else min(ceiling, target)
-        return _cap_pinned_blocks(k, n, ceiling, _ram_cap_blocks(free_ram + held, slab_bytes))
-
     for attr in _CANDIDATE_BLOCK_ATTRS:
         obj = getattr(dm, attr, None)
-        held = 0
         if isinstance(obj, StrataRingModuleList):
             ring = obj
-            held = ring.pinned_host_bytes
-            max_pinned = pinned_blocks(len(ring), ring.slab_bytes, held, ring._target_pinned_blocks)
+            max_pinned = None if budget is None else budget // ring.slab_bytes
             # The tier layout follows from max_pinned_blocks alone; a detach drops disk buffers but keeps it
             prev = ring.max_pinned_blocks
             ring.set_pinned_budget(max_pinned)
@@ -110,7 +63,7 @@ def _discover_or_attach_rings(
             spec = inspect_homogeneous_module_list(obj, min_blocks=4, min_total_bytes=128 * 1024 * 1024)
             if spec is None:
                 continue
-            max_pinned = pinned_blocks(len(obj), spec[1], 0, None)
+            max_pinned = None if budget is None else budget // spec[1]
             ring = StrataRingModuleList(obj, device=device, enable_timing=True, max_pinned_blocks=max_pinned)
             setattr(dm, attr, ring)
             verb = "Packed"
@@ -120,8 +73,6 @@ def _discover_or_attach_rings(
         n_disk = len(ring._disk_plans)
         if budget is not None:
             budget = max(0, budget - (len(ring) - n_disk) * ring.slab_bytes)
-        if free_ram is not None:
-            free_ram -= ring.pinned_host_bytes - held
         if verb is None:
             continue
         if n_disk < len(ring) - ring.max_pinned_blocks:
@@ -504,18 +455,7 @@ class StrataRingOffload:
                         "step": 0.5,
                         "tooltip": (
                             "With disk_streaming on: pin at most this many GB of blocks in host RAM and stream the "
-                            "rest from disk. 0 streams every block from disk. With auto_pinned_ram on, a ceiling "
-                            "(0: none)."
-                        ),
-                    },
-                ),
-                "auto_pinned_ram": (
-                    "BOOLEAN",
-                    {
-                        "default": False,
-                        "tooltip": (
-                            "With disk_streaming on: after each run, pin only as many blocks as needed to hide disk "
-                            "reads behind compute, within max_pinned_ram_gb and free RAM. Applied from the next run."
+                            "rest from disk. 0 streams every block from disk."
                         ),
                     },
                 ),
@@ -542,7 +482,6 @@ class StrataRingOffload:
         log_stats: bool = True,
         disk_streaming: bool = False,
         max_pinned_ram_gb: float = 0.0,
-        auto_pinned_ram: bool = False,
     ) -> tuple[Any]:
         import comfy.model_management as mm
         from comfy.patcher_extension import CallbacksMP
@@ -555,12 +494,7 @@ class StrataRingOffload:
             # Packing hides the block layers from ComfyUI and strips their pin records: release ComfyUI's RAM pins
             # first, or a model that already ran without StrataRing crashes on its next unload
             m.partially_unload_ram(1e32)
-        auto_pin = disk_streaming and auto_pinned_ram
-        ceiling_gb = max_pinned_ram_gb if disk_streaming and not (auto_pin and max_pinned_ram_gb <= 0.0) else None
-        cpu = torch.device("cpu")
-        rings = _discover_or_attach_rings(
-            dm, device=load_device, max_pinned_ram_gb=ceiling_gb, free_ram=mm.get_free_memory(cpu) if auto_pin else None
-        )
+        rings = _discover_or_attach_rings(dm, device=load_device, max_pinned_ram_gb=max_pinned_ram_gb if disk_streaming else None)
         ring_attrs = tuple(rings.keys())
 
         # Bit-exact long-context activation VRAM savers (activates only for >16k tokens, 0 overhead otherwise)
@@ -606,18 +540,6 @@ class StrataRingOffload:
             else:
                 per_ring_cache = -1.0  # auto_hybrid
 
-            if auto_pin:
-                # Apply the target picked at cleanup before any ensure_gpu_ready, shrinking rings first so growing
-                # ones can use the RAM they free; RAM may have filled up since, so cap by it again
-                free_ram = mm.get_free_memory(cpu)
-                pending = [(r, len(r) if r._target_pinned_blocks is None else r._target_pinned_blocks) for r in rings.values()]
-                for ring, target in sorted(pending, key=lambda p: p[1] > p[0].max_pinned_blocks):
-                    if target == ring.max_pinned_blocks:
-                        continue
-                    n, held = len(ring), ring.pinned_host_bytes
-                    ring.set_pinned_budget(_cap_pinned_blocks(target, n, n, _ram_cap_blocks(free_ram + held, ring.slab_bytes)))
-                    free_ram -= ring.pinned_host_bytes - held
-
             for attr, ring in rings.items():
                 # In auto_hybrid with >1 ring, reserve space for the other rings' 2 slabs too
                 extra_other_rings_gb = sum(
@@ -627,7 +549,7 @@ class StrataRingOffload:
                     device=dev,
                     cache_vram_gb=per_ring_cache,
                     vram_headroom_gb=float(vram_headroom_gb) + extra_other_rings_gb,
-                    enable_timing=bool(log_stats or auto_pin),
+                    enable_timing=bool(log_stats),
                 )
                 if ring._active_patch_fingerprint != state["patch_uuid"] or ring._resident_patched_fingerprint != state["patch_uuid"]:
                     max_lora_mb = 512.0
@@ -665,8 +587,6 @@ class StrataRingOffload:
                             f"hidden={st.get('hidden_dma_pct', 100.0):.1f}%",
                             flush=True,
                         )
-            if auto_pin and state["t_start"] > 0:
-                _retarget_pinned_blocks()
             state["t_start"] = 0.0
             if free_vram_after_sampling:
                 for ring in rings.values():
@@ -675,35 +595,6 @@ class StrataRingOffload:
             else:
                 for ring in rings.values():
                     ring.rebind_streamed_to_host()
-
-        def _retarget_pinned_blocks() -> None:
-            # Runs before release_gpu, which drops the timing events and VRAM residents
-            free_ram = mm.get_free_memory(cpu)
-            ceiling = None if ceiling_gb is None else int(ceiling_gb * (1024 ** 3))
-            for attr, ring in rings.items():
-                n, slab = len(ring), ring.slab_bytes
-                held = ring.pinned_host_bytes
-                target = ring.max_pinned_blocks
-                timings = ring.auto_timings() if ring._src else None
-                if timings is not None:
-                    target = _auto_pinned_blocks(
-                        n,
-                        ring.max_pinned_blocks,
-                        *timings,
-                        len(ring._resident_indices),
-                        n if ceiling is None else ceiling // slab,
-                        _ram_cap_blocks(free_ram + held, slab),
-                    )
-                    if target != ring.max_pinned_blocks:
-                        ring._target_pinned_blocks = target
-                        print(
-                            f"[StrataRing] auto pin {attr}: compute {timings[0]:.0f} ms, disk read {timings[1]:.0f} ms "
-                            f"per block -> {target}/{n} blocks pinned ({target * slab / 1e9:.1f} GB) from next run",
-                            flush=True,
-                        )
-                    free_ram += held - (target + (2 if target < n else 0)) * slab
-                if ceiling is not None:
-                    ceiling = max(0, ceiling - target * slab)
 
         def _on_detach(patcher: Any, unpatch_all: bool = True) -> None:
             logger.debug(

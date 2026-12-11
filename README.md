@@ -2,7 +2,7 @@
 
 **Run full-precision 26 GB BF16 DiT models (Krea 2, Z-Image, Flux, Wan, Qwen-Image) on 8–12 GB GPUs at near-native speed — without 4-bit quantization artifacts.**
 
-Drop a single node (`StrataRing Offload`) right before `KSampler` to replace per-tensor offloading with a **zero-allocation 2-slot contiguous 4 KB page-aligned pinned ring buffer**, **cross-step PCIe lookahead prefetch**, and **zero-allocation Tensor Core `addmm_` LoRA patching**.
+Drop a single node (`StrataRing Offload`) right before `KSampler` to replace per-tensor offloading with a **zero-allocation 2-slot contiguous 4 KB page-aligned pinned ring buffer**, **cross-step PCIe lookahead prefetch**, and **LoRA patching on the transient GPU slots**.
 
 *Inspired by [Strata](https://github.com/Niko1221/Strata) — applying tiered memory streaming and async lookahead to full-precision Diffusion Transformers in ComfyUI.*
 
@@ -23,7 +23,7 @@ Nothing magical here — **StrataRing** applies classic GPU systems engineering 
 - **1 coalesced `cudaMemcpyAsync` per DiT block:** Packs every block's parameters and buffers into a single 4 KB page-aligned, 256-byte-stride contiguous pinned host slab (`cudaMemoryTypeHost` / true hardware DMA).
 - **2-slot ping-pong GPU arena (zero runtime `cudaMalloc`):** Pre-allocates only 2 GPU block slabs; compute runs on slot `i & 1` while the dedicated DMA stream prefetches block `(i + 1) % N` into slot `(i + 1) & 1`.
 - **Cross-step lookahead prefetch:** While the last block of step `t` computes, block `0` of step `t + 1` is already arriving over PCIe (supports both even and odd block counts) — hiding **92–99.5% of PCIe transfer time** behind compute.
-- **Zero-alloc Tensor Core `addmm_` LoRA patching on immutable base slabs:** Base weights stay 1× in pinned RAM (works on 32 GB RAM machines). Standard LoRA patches execute directly in-place on transient GPU slots via cuBLAS `addmm_` (**0 bytes** temporary FP32 VRAM, **0.003 s** LoRA swap without repacking, exact fallback to `comfy.lora.calculate_weight` for DoRA/LoHa/LoKr).
+- **LoRA patching on immutable base slabs:** Base weights stay 1× in pinned RAM (works on 32 GB RAM machines). LoRA patches are applied in place on the transient GPU slots with ComfyUI's own `comfy.lora.calculate_weight`, so results match stock ComfyUI exactly (LoRA swaps need no repacking).
 - **Auto-hybrid interleaved VRAM cache + ComfyUI DynamicVRAM compatibility:** Pins evenly interleaved blocks in spare VRAM above headroom when available, exposes zero-copy `_save_to_state_dict()` so ComfyUI `LoraLoader` works on cached models, and runs cleanly alongside ComfyUI's default `DynamicVRAM (comfy-aimdo)` without requiring `--disable-dynamic-vram`.
 
 ---

@@ -12,7 +12,7 @@ from typing import Any, Callable, Optional
 import torch
 import torch.nn as nn
 
-from .ring_streamer import StrataRingModuleList, _alloc_pinned_slab, inspect_homogeneous_module_list
+from .ring_streamer import StrataRingModuleList, inspect_homogeneous_module_list
 
 logger = logging.getLogger("ComfyUI-StrataRing")
 
@@ -145,127 +145,6 @@ def _stage_patch_item_to_device(patch_item: tuple, device: torch.device) -> tupl
     return patch_item
 
 
-def _parse_fast_lora_patch(
-    patch_item: tuple,
-    target_dtype: torch.dtype,
-) -> Optional[tuple[torch.Tensor, torch.Tensor, int, int, int, float, float, Any]]:
-    """Validate and extract `(up, down, rank, out_dim, in_dim, beta, eff_scale, offset)` for a standard LoRA."""
-    strength, v, strength_model, offset, function = patch_item
-    if function is not None or target_dtype not in (torch.bfloat16, torch.float16, torch.float32):
-        return None
-
-    weights_tuple = None
-    if getattr(v, "name", None) == "lora" and hasattr(v, "weights") and isinstance(v.weights, tuple):
-        weights_tuple = v.weights
-    elif isinstance(v, tuple) and len(v) >= 2 and v[0] == "lora" and isinstance(v[1], tuple):
-        weights_tuple = v[1]
-    if weights_tuple is None or len(weights_tuple) < 2:
-        return None
-
-    up = weights_tuple[0]
-    down = weights_tuple[1]
-    alpha = weights_tuple[2] if len(weights_tuple) > 2 else None
-    mid = weights_tuple[3] if len(weights_tuple) > 3 else None
-    dora_scale = weights_tuple[4] if len(weights_tuple) > 4 else None
-    reshape = weights_tuple[5] if len(weights_tuple) > 5 else None
-
-    if mid is not None or dora_scale is not None or reshape is not None:
-        return None
-    if not isinstance(up, torch.Tensor) or not isinstance(down, torch.Tensor):
-        return None
-
-    rank = int(down.shape[0])
-    if rank <= 0 or up.shape[0] <= 0 or (up.numel() % up.shape[0]) != 0 or (down.numel() % rank) != 0:
-        return None
-    out_dim = int(up.shape[0])
-    up_cols = up.numel() // out_dim
-    in_dim = down.numel() // rank
-    if up_cols != rank or in_dim <= 0:
-        return None
-    if alpha is not None:
-        alpha_val = float(alpha.item() if isinstance(alpha, torch.Tensor) else alpha)
-        eff_scale = float(strength) * (alpha_val / float(rank))
-    else:
-        eff_scale = float(strength)
-    beta = float(strength_model)
-    return up, down, rank, out_dim, in_dim, beta, eff_scale, offset
-
-
-def _try_build_fast_lora_op(
-    patch_item: tuple,
-    device: torch.device,
-    target_dtype: torch.dtype,
-    stream_from_cpu: bool = False,
-    slab_alloc: Optional[Callable[[tuple[int, ...], torch.dtype], tuple[torch.Tensor, torch.Tensor]]] = None,
-) -> Optional[Callable[[torch.Tensor], None]]:
-    """Build a zero-allocation in-place cuBLAS `addmm_` op for standard low-rank LoRA patches.
-
-    Computes `W = strength_model * W + (strength * alpha / rank) * (up @ down)` directly
-    into the transient GPU ring-slab view with 0 bytes of temporary VRAM allocation and
-    FP32 Tensor Core accumulation — avoiding ComfyUI's 192-384 MB FP32 scratch buffers
-    per linear layer. When `stream_from_cpu=True` (used automatically for large LoRAs
-    such as 1.8 GB video Turbo LoRAs), keeps `up`/`down` in a pinned anonymous host slab
-    and streams only one layer's LoRA slice at a time (0 MB resident LoRA VRAM). Returns None
-    for exotic adapters (DoRA/LoHa/LoKr/Tucker/custom fn) so the caller seamlessly falls back
-    to `comfy.lora.calculate_weight`.
-    """
-    parsed = _parse_fast_lora_patch(patch_item, target_dtype)
-    if parsed is None:
-        return None
-    up, down, rank, out_dim, in_dim, beta, eff_scale, offset = parsed
-
-    if stream_from_cpu:
-        if slab_alloc is None:
-            up_bytes = (out_dim * rank * target_dtype.itemsize + 255) & ~255
-            down_bytes = (rank * in_dim * target_dtype.itemsize + 255) & ~255
-            total = (up_bytes + down_bytes + 4095) & ~4095
-            owner = _alloc_pinned_slab(total)
-            up_cpu = owner[: out_dim * rank * target_dtype.itemsize].view(target_dtype).view(out_dim, rank)
-            down_cpu = (
-                owner[up_bytes : up_bytes + rank * in_dim * target_dtype.itemsize]
-                .view(target_dtype)
-                .view(rank, in_dim)
-            )
-        else:
-            up_cpu, owner = slab_alloc((out_dim, rank), target_dtype)
-            down_cpu, _ = slab_alloc((rank, in_dim), target_dtype)
-        up_cpu.copy_(up.detach().reshape(out_dim, rank).to(device="cpu", dtype=target_dtype))
-        down_cpu.copy_(down.detach().reshape(rank, in_dim).to(device="cpu", dtype=target_dtype))
-
-        # Keep `owner` (the uint8 slab tensor carrying the cudaHostUnregister finalizer) alive as long
-        # as this closure is alive; dtype-reinterpreting views do not retain a ref to the uint8 base tensor.
-        def _apply_streamed(weight_view: torch.Tensor, _owner: torch.Tensor = owner) -> None:
-            w = weight_view.narrow(offset[0], offset[1], offset[2]) if offset is not None else weight_view
-            up_g = up_cpu.to(device=device, non_blocking=True)
-            down_g = down_cpu.to(device=device, non_blocking=True)
-            if w.shape[0] == out_dim and w.numel() == out_dim * in_dim:
-                w.reshape(out_dim, in_dim).addmm_(up_g, down_g, beta=beta, alpha=eff_scale)
-            else:
-                w_2d = w.reshape(w.shape[0], -1)
-                r_out = min(w_2d.shape[0], out_dim)
-                r_in = min(w_2d.shape[1], in_dim)
-                w_2d[:r_out, :r_in].addmm_(up_g[:r_out, :], down_g[:, :r_in], beta=beta, alpha=eff_scale)
-            del up_g, down_g
-
-        return _apply_streamed
-
-    up_2d = up.detach().reshape(out_dim, rank).to(device=device, dtype=target_dtype, non_blocking=True).contiguous()
-    down_2d = down.detach().reshape(rank, in_dim).to(device=device, dtype=target_dtype, non_blocking=True).contiguous()
-
-    def _apply_fast(weight_view: torch.Tensor) -> None:
-        w = weight_view.narrow(offset[0], offset[1], offset[2]) if offset is not None else weight_view
-        if w.shape[0] == out_dim and w.numel() == out_dim * in_dim:
-            w.reshape(out_dim, in_dim).addmm_(up_2d, down_2d, beta=beta, alpha=eff_scale)
-        else:
-            # Shape mismatch fallback (e.g. sliced/padded weight)
-            w_2d = w.reshape(w.shape[0], -1)
-            r_out = min(w_2d.shape[0], out_dim)
-            r_in = min(w_2d.shape[1], in_dim)
-            w_2d[:r_out, :r_in].addmm_(up_2d[:r_out, :], down_2d[:, :r_in], beta=beta, alpha=eff_scale)
-
-    return _apply_fast
-
-
 def _estimate_patch_bytes(raw_patches: dict[str, list], prefix: str) -> int:
     """Estimate total tensor bytes across all patches targeting `prefix`."""
     total = 0
@@ -294,11 +173,10 @@ def _compile_layer_patch_fns(
     max_gpu_lora_mb: float = 256.0,
 ) -> dict[int, list[tuple[str, Callable[[torch.Tensor], None]]]]:
     """Convert ComfyUI `patches` dict entries for `diffusion_model.<attr>.<i>.<param>`
-    into fast per-layer GPU-slot patch callables.
+    into per-layer GPU-slot patch callables using ComfyUI's own LoRA math, so patched blocks match stock exactly.
 
-    Small LoRAs (<= `max_gpu_lora_mb`) stay pre-staged on GPU for 0 ms transfer.
-    Large LoRAs (e.g. 1.8 GB video Turbo LoRAs) stream per-layer from pinned CPU RAM
-    for 0 MB resident LoRA VRAM.
+    Small LoRAs (<= `max_gpu_lora_mb`) are pre-staged on GPU. Larger ones (e.g. 1.8 GB video Turbo LoRAs)
+    stay in CPU RAM and are copied per layer, for 0 MB resident LoRA VRAM.
     """
     import comfy.lora
     import comfy.utils
@@ -308,14 +186,12 @@ def _compile_layer_patch_fns(
     stream_from_cpu = patch_bytes > int(max_gpu_lora_mb * 1024 * 1024)
     if stream_from_cpu:
         print(
-            f"[StrataRing] Streaming large LoRA per-layer from pinned RAM "
+            f"[StrataRing] Streaming large LoRA per-layer from CPU RAM "
             f"({patch_bytes / (1024 ** 2):.0f} MB > {max_gpu_lora_mb:.0f} MB threshold -> 0 MB resident LoRA VRAM)",
             flush=True,
         )
 
     compiled: dict[int, list[tuple[str, Callable[[torch.Tensor], None]]]] = {}
-
-    matched: list[tuple[str, int, str, Any, list]] = []
     for key, patch_list in raw_patches.items():
         if not key.startswith(prefix) or not patch_list:
             continue
@@ -331,100 +207,33 @@ def _compile_layer_patch_fns(
         entry = ring._entry_by_name.get(param_name)
         if entry is None:
             continue
-        matched.append((key, layer_idx, param_name, entry, patch_list))
+        staged = list(patch_list) if stream_from_cpu else [_stage_patch_item_to_device(p, device) for p in patch_list]
 
-    # Allocate a single contiguous pinned anonymous slab for all CPU-streamed fast LoRA tensors
-    # instead of calling `.pin_memory()` per tensor (which leaks into PyTorch's caching host allocator).
-    slab_alloc: Optional[Callable[[tuple[int, ...], torch.dtype], tuple[torch.Tensor, torch.Tensor]]] = None
-    if stream_from_cpu:
-        total_lora_bytes = 0
-        for _, _, _, entry, patch_list in matched:
-            if entry.quant is not None:
-                continue
-            target_dtype = entry.dtype
-            for p in patch_list:
-                parsed = _parse_fast_lora_patch(p, target_dtype)
-                if parsed is not None:
-                    _, _, rank, out_dim, in_dim, _, _, _ = parsed
-                    total_lora_bytes += (out_dim * rank * target_dtype.itemsize + 255) & ~255
-                    total_lora_bytes += (rank * in_dim * target_dtype.itemsize + 255) & ~255
-        if total_lora_bytes > 0:
-            lora_slab = _alloc_pinned_slab((total_lora_bytes + 4095) & ~4095)
-            slab_cursor = [0]
+        def _make_patch(k: str, plist: list) -> Callable[[torch.Tensor], None]:
+            def _apply(weight_view: torch.Tensor) -> None:
+                patched = comfy.lora.calculate_weight(plist, weight_view, k, intermediate_dtype=weight_view.dtype)
+                if patched is not weight_view:
+                    weight_view.copy_(patched)
 
-            def _alloc_from_lora_slab(shape: tuple[int, ...], dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
-                numel = 1
-                for dim in shape:
-                    numel *= dim
-                nbytes = numel * dtype.itemsize
-                pos = slab_cursor[0]
-                slab_cursor[0] = pos + ((nbytes + 255) & ~255)
-                return lora_slab[pos : pos + nbytes].view(dtype).view(shape), lora_slab
+            return _apply
 
-            slab_alloc = _alloc_from_lora_slab
-
-    for key, layer_idx, param_name, entry, patch_list in matched:
-        # Compile each patch in the chain: zero-alloc Tensor Core `addmm_` for standard LoRAs,
-        # universal `comfy.lora.calculate_weight` fallback for exotic adapters (DoRA/LoHa/LoKr/diff).
-        target_dtype = entry.quant.orig_dtype if entry.quant is not None else entry.dtype
-        ops: list[Callable[[torch.Tensor], None]] = []
-        for p in patch_list:
-            # Quantized weights get requantized, so a one-ulp difference from ComfyUI's LoRA math flips int8 values:
-            # use `calculate_weight` for them to match ComfyUI exactly
-            fast_op = (
-                None
-                if entry.quant is not None
-                else _try_build_fast_lora_op(
-                    p, device, target_dtype, stream_from_cpu=stream_from_cpu, slab_alloc=slab_alloc
-                )
-            )
-            if fast_op is not None:
-                ops.append(fast_op)
-            else:
-                staged_one = [p] if stream_from_cpu else [_stage_patch_item_to_device(p, device)]
-
-                def _make_fallback(k: str, plist: list) -> Callable[[torch.Tensor], None]:
-                    def _apply(weight_view: torch.Tensor) -> None:
-                        patched = comfy.lora.calculate_weight(
-                            plist,
-                            weight_view,
-                            k,
-                            intermediate_dtype=weight_view.dtype,
-                        )
-                        if patched is not weight_view:
-                            weight_view.copy_(patched)
-
-                    return _apply
-
-                ops.append(_make_fallback(key, staged_one))
-
-        if not ops:
-            continue
+        fn = _make_patch(key, staged)
         if entry.quant is not None:
             # Like ComfyUI's dynamic LoRA cast: patch the dequantized weight, then requantize it in place with
             # recalculated scales and stochastic rounding seeded by the module name, so quantized kernels
             # (e.g. H3 Optimizations' ConvRot INT8) keep receiving a quantized weight
             seed = comfy.utils.string_to_seed(key.rsplit(".", 1)[0])
 
-            def _make_requant(chain: list[Callable[[torch.Tensor], None]], seed: int) -> Callable[[torch.Tensor], None]:
+            def _make_requant(patch: Callable[[torch.Tensor], None], seed: int) -> Callable[[torch.Tensor], None]:
                 def _apply_requant(qt: torch.Tensor) -> None:
                     w = qt.dequantize()
-                    for op in chain:
-                        op(w)
+                    patch(w)
                     qt.copy_(qt.requantize_from_float(w, scale="recalculate", stochastic_rounding=seed))
+
                 return _apply_requant
 
-            compiled.setdefault(layer_idx, []).append((param_name, _make_requant(ops, seed)))
-        elif len(ops) == 1:
-            compiled.setdefault(layer_idx, []).append((param_name, ops[0]))
-        else:
-            def _make_chain(chain: list[Callable[[torch.Tensor], None]]) -> Callable[[torch.Tensor], None]:
-                def _apply_chain(weight_view: torch.Tensor) -> None:
-                    for op in chain:
-                        op(weight_view)
-                return _apply_chain
-
-            compiled.setdefault(layer_idx, []).append((param_name, _make_chain(ops)))
+            fn = _make_requant(fn, seed)
+        compiled.setdefault(layer_idx, []).append((param_name, fn))
 
     return compiled
 

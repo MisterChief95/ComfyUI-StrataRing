@@ -11,6 +11,7 @@ import torch.nn as nn
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT.parent))
+sys.path.insert(0, str(REPO_ROOT.parent.parent))  # ComfyUI root, for comfy.lora
 
 from importlib import import_module
 
@@ -343,36 +344,36 @@ def test_quantized_tensor_int8_convrot_parity_and_lora():
 
 
 def test_streamed_large_lora_zero_vram_parity() -> None:
-    """Verify `stream_from_cpu=True` LoRA op matches GPU-resident LoRA op bit-for-bit with 0 resident VRAM."""
+    """Streamed (CPU-resident) and GPU-staged LoRA patches both match ComfyUI's `calculate_weight` exactly."""
+    import comfy.lora
+    from comfy.weight_adapter.lora import LoRAAdapter
+
     nodes_mod = import_module(f"{REPO_ROOT.name}.nodes")
     torch.manual_seed(777)
     device = torch.device("cuda")
+    ring = StrataRingModuleList(nn.ModuleList([_ToyBlock(256).to(torch.bfloat16) for _ in range(4)]), device=device, enable_timing=False)
     w_base = torch.randn(512, 256, device=device, dtype=torch.bfloat16)
     up = torch.randn(512, 32, dtype=torch.bfloat16) * 0.05
     down = torch.randn(32, 256, dtype=torch.bfloat16) * 0.05
-    patch_item = (1.0, ("lora", (up, down, 32.0, None, None, None)), 1.0, None, None)
+    plist = [(0.8, LoRAAdapter(set(), (up, down, 16.0, None, None, None)), 1.0, None, None)]
+    key = "diffusion_model.blocks.0.fc1.weight"
 
     torch.cuda.synchronize()
     mem_before = torch.cuda.memory_allocated()
-    op_streamed = nodes_mod._try_build_fast_lora_op(patch_item, device, torch.bfloat16, stream_from_cpu=True)
+    streamed = nodes_mod._compile_layer_patch_fns("blocks", ring, {key: plist}, device, max_gpu_lora_mb=0.0)[0][0][1]
     torch.cuda.synchronize()
-    mem_after_streamed = torch.cuda.memory_allocated()
-    assert op_streamed is not None
-    assert mem_after_streamed == mem_before, (
-        f"Expected 0 resident VRAM for streamed LoRA, got {mem_after_streamed - mem_before} bytes"
-    )
+    assert torch.cuda.memory_allocated() == mem_before, "streamed LoRA must not stay resident in VRAM"
+    staged = nodes_mod._compile_layer_patch_fns("blocks", ring, {key: plist}, device, max_gpu_lora_mb=1024.0)[0][0][1]
 
-    op_gpu = nodes_mod._try_build_fast_lora_op(patch_item, device, torch.bfloat16, stream_from_cpu=False)
-    assert op_gpu is not None
-
-    w1 = w_base.clone()
-    w2 = w_base.clone()
+    ref = comfy.lora.calculate_weight(plist, w_base.clone(), key, intermediate_dtype=torch.bfloat16)
+    w1, w2 = w_base.clone(), w_base.clone()
     with torch.inference_mode():
-        op_gpu(w1)
-        op_streamed(w2)
-    diff = (w1 - w2).abs().max().item()
-    assert diff == 0.0, f"Streamed vs GPU LoRA mismatch: {diff}"
-    print("PASS: test_streamed_large_lora_zero_vram_parity (0 B resident VRAM, exact 0.0 diff)")
+        streamed(w1)
+        staged(w2)
+    assert not torch.equal(ref, w_base), "LoRA patch had no effect"
+    assert torch.equal(w1, ref) and torch.equal(w2, ref), "LoRA patch differs from ComfyUI's calculate_weight"
+    ring.release_all()
+    print("PASS: test_streamed_large_lora_zero_vram_parity (0 B resident VRAM, streamed == staged == calculate_weight)")
 
 
 def test_aimdo_c_pointer_not_duplicated() -> None:
@@ -760,9 +761,9 @@ def test_rebind_and_release_disk_buffers() -> None:
     print("PASS: test_rebind_and_release_disk_buffers (rebind_streamed_to_host, release_disk_buffers, exact 0.0 diff)")
 
 
-def test_hardening_and_single_slab_lora() -> None:
+def test_hardening() -> None:
     """Verify __getattr__ bounds/ASCII, negative max_pinned_blocks clamp, mixed model_dtype rejection,
-    zero-byte side buffer guard, and single-slab CPU-streamed LoRA allocation."""
+    and zero-byte side buffer guard."""
     import types
 
     torch.manual_seed(19)
@@ -796,36 +797,8 @@ def test_hardening_and_single_slab_lora() -> None:
     plan, fref = ring_mod._build_disk_plan([(big, e_big), (empty_t, e_empty)])
     assert fref == 1 and plan.side is None and plan.side_parts == []
 
-    # Single pinned slab shared across all streamed LoRA tensors in _compile_layer_patch_fns
-    nodes_mod = import_module(f"{REPO_ROOT.name}.nodes")
-    raw_patches = {}
-    for i in range(len(ring)):
-        up = torch.randn(256, 8, dtype=torch.bfloat16) * 0.05
-        down = torch.randn(8, 128, dtype=torch.bfloat16) * 0.05
-        raw_patches[f"diffusion_model.blocks.{i}.fc1.weight"] = [
-            (1.0, ("lora", (up, down, 8.0, None, None, None)), 1.0, None, None)
-        ]
-    # Force stream_from_cpu=True with max_gpu_lora_mb=0.0
-    compiled = nodes_mod._compile_layer_patch_fns("blocks", ring, raw_patches, device, max_gpu_lora_mb=0.0)
-    assert len(compiled) == len(ring)
-    storage_ptrs = set()
-    owners = set()
-    for items in compiled.values():
-        _, fn = items[0]
-        if fn.__defaults__:
-            for d in fn.__defaults__:
-                if isinstance(d, torch.Tensor):
-                    assert d.is_pinned(), "LoRA slab owner must stay pinned while compiled ops are live"
-                    owners.add(id(d))
-        for cell in fn.__closure__ or ():
-            val = cell.cell_contents
-            if isinstance(val, torch.Tensor):
-                assert val.is_pinned(), "Streamed LoRA view should reside in a pinned anonymous slab"
-                storage_ptrs.add(val.untyped_storage().data_ptr())
-    assert len(storage_ptrs) == 1, f"Expected 1 shared LoRA pinned slab across all layers, got {len(storage_ptrs)}"
-    assert len(owners) == 1, f"Expected 1 shared LoRA slab owner across all layers, got {len(owners)}"
     ring.release_all()
-    print("PASS: test_hardening_and_single_slab_lora (bounds/ASCII, clamp, dtype check, 0B side, 1 shared LoRA slab)")
+    print("PASS: test_hardening (bounds/ASCII, clamp, dtype check, 0B side)")
 
 
 if __name__ == "__main__":
@@ -842,5 +815,5 @@ if __name__ == "__main__":
     test_finalizer_cleans_handle_reader_and_layers()
     test_disk_reader_error_recovery()
     test_rebind_and_release_disk_buffers()
-    test_hardening_and_single_slab_lora()
+    test_hardening()
     print(f"ALL UNIT TESTS PASSED in {time.perf_counter() - t0:.2f}s")

@@ -193,7 +193,7 @@ def _build_disk_plan(raws: list[tuple[torch.Tensor, _SlabEntry]]) -> Optional[tu
 
 def _alloc_staging(nbytes: int) -> torch.Tensor:
     """Pinned comfy-aimdo host buffer as a uint8 tensor, for `read_file_slice` disk reads."""
-    buf = comfy_aimdo.host_buffer.HostBuffer(nbytes)
+    buf = comfy_aimdo.host_buffer.HostBuffer(nbytes, mark_cold=False)  # keep the OS file cache warm on Linux too
     arr = (ctypes.c_uint8 * nbytes).from_address(buf.get_raw_address())
     arr.hostbuf = buf  # views of the tensor keep the buffer alive
     t = torch.frombuffer(arr, dtype=torch.uint8)

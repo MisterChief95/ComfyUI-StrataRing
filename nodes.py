@@ -462,6 +462,8 @@ class StrataRingOffload:
                     cache_vram_gb=per_ring_cache,
                     vram_headroom_gb=float(vram_headroom_gb) + extra_other_rings_gb,
                     enable_timing=bool(log_stats),
+                    # Counts VRAM that DynamicVRAM can evict from idle models, but not this model's own weights
+                    free_vram_bytes=max(0, patcher.get_free_memory(dev) - (patcher.loaded_size() - patcher.model.model_loaded_weight_memory)),
                 )
                 if ring._active_patch_fingerprint != fingerprint or ring._resident_patched_fingerprint != fingerprint:
                     max_lora_mb = 512.0

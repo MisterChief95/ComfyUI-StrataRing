@@ -778,6 +778,7 @@ class StrataRingModuleList(nn.Module):
         cache_vram_gb: float = 0.0,
         vram_headroom_gb: float = 2.5,
         enable_timing: Optional[bool] = None,
+        free_vram_bytes: Optional[int] = None,
     ) -> int:
         """Allocate the 2-slot GPU ring arena and optional interleaved resident slabs.
 
@@ -789,6 +790,8 @@ class StrataRingModuleList(nn.Module):
                 `< 0`  -> auto-hybrid: use spare free VRAM above `2 * slab + vram_headroom_gb`.
             vram_headroom_gb: VRAM reserved for activations, attention, and VAE in auto mode.
             enable_timing: Optional override for CUDA event profiling.
+            free_vram_bytes: Free VRAM as the caller's memory manager sees it (defaults to the CUDA driver's
+                free memory plus PyTorch's unused cached reserve).
 
         Returns:
             Number of GPU-resident blocks allocated.
@@ -805,14 +808,13 @@ class StrataRingModuleList(nn.Module):
 
         # Determine target resident block count
         target_resident = 0
-        if cache_vram_gb < 0.0:
-            # Auto-hybrid: inspect free VRAM on target device (including PyTorch's unused cached reserve)
-            free_bytes, _ = torch.cuda.mem_get_info(self._device)
-            cached_unused = max(
+        if cache_vram_gb != 0.0 and free_vram_bytes is None:
+            free_vram_bytes = torch.cuda.mem_get_info(self._device)[0] + max(
                 0,
                 torch.cuda.memory_reserved(self._device) - torch.cuda.memory_allocated(self._device),
             )
-            effective_free = free_bytes + cached_unused + self.active_vram_bytes
+        if cache_vram_gb < 0.0:
+            effective_free = free_vram_bytes + self.active_vram_bytes
             base_needed = 2 * self.slab_bytes + int(vram_headroom_gb * (1024 ** 3))
             spare = max(0, effective_free - base_needed)
             target_resident = min(self._n_layers, int(spare // self.slab_bytes))
@@ -823,12 +825,7 @@ class StrataRingModuleList(nn.Module):
         elif cache_vram_gb > 0.0:
             budget_bytes = int(cache_vram_gb * (1024 ** 3))
             # Safety cap against actual free VRAM so manual_gb never OOMs
-            free_bytes, _ = torch.cuda.mem_get_info(self._device)
-            cached_unused = max(
-                0,
-                torch.cuda.memory_reserved(self._device) - torch.cuda.memory_allocated(self._device),
-            )
-            effective_free = free_bytes + cached_unused + self.active_vram_bytes
+            effective_free = free_vram_bytes + self.active_vram_bytes
             safety_headroom = int(max(1.5, min(vram_headroom_gb, 2.0)) * (1024 ** 3))
             max_safe_spare = max(0, effective_free - (2 * self.slab_bytes + safety_headroom))
             safe_budget = min(budget_bytes, max_safe_spare)

@@ -84,7 +84,7 @@ Or search for **StrataRing** in ComfyUI-Manager ([Comfy Registry page](https://r
 
 ```bash
 cd ComfyUI/custom_nodes
-git clone https://github.com/MisterChief95/ComfyUI-StrataRing.git
+git clone https://github.com/alexeyvolkoff/ComfyUI-StrataRing.git
 ```
 
 No extra Python dependencies required — pure PyTorch + CUDA.

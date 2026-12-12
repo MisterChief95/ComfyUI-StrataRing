@@ -160,35 +160,29 @@ def _build_disk_plan(raws: list[tuple[torch.Tensor, _SlabEntry]]) -> Optional[tu
         return None
 
     disk.sort()
-    spans: list[list[int]] = []
-    for f_off, _, nbytes in disk:
-        if spans and f_off <= spans[-1][1]:
-            spans[-1][1] = max(spans[-1][1], f_off + nbytes)
-        else:
-            spans.append([f_off, f_off + nbytes])
-    runs = []
-    staged = 0
-    for a, b in spans:
-        runs.append((a, b - a, staged))
-        staged += b - a
+    runs: list[tuple[int, int, int]] = []
     parts = []
     for f_off, slab_off, nbytes in disk:
-        a0, _, s_off = next(r for r in reversed(runs) if r[0] <= f_off)
-        parts.append((s_off + f_off - a0, slab_off, nbytes))
+        if runs and f_off <= runs[-1][0] + runs[-1][1]:  # overlaps or touches the previous run: extend it
+            a0, n0, s0 = runs[-1]
+            runs[-1] = (a0, max(n0, f_off + nbytes - a0), s0)
+        else:
+            runs.append((f_off, nbytes, runs[-1][2] + runs[-1][1] if runs else 0))
+        a0, _, s0 = runs[-1]
+        parts.append((s0 + f_off - a0, slab_off, nbytes))
 
     side = None
     side_parts = []
-    if small:
-        side_bytes = sum((n + 255) & ~255 for _, n, _ in small)
-        if side_bytes > 0:
-            side = _alloc_pinned_slab(side_bytes)
-            pos = 0
-            for slab_off, nbytes, src in small:
-                if nbytes == 0:
-                    continue
-                side[pos : pos + nbytes].view(src.dtype).view(src.shape).copy_(src.detach().cpu())
-                side_parts.append((pos, slab_off, nbytes))
-                pos += (nbytes + 255) & ~255
+    side_bytes = sum((n + 255) & ~255 for _, n, _ in small)
+    if side_bytes > 0:
+        side = _alloc_pinned_slab(side_bytes)
+        pos = 0
+        for slab_off, nbytes, src in small:
+            if nbytes == 0:
+                continue
+            side[pos : pos + nbytes].view(src.dtype).view(src.shape).copy_(src.detach().cpu())
+            side_parts.append((pos, slab_off, nbytes))
+            pos += (nbytes + 255) & ~255
     return _DiskPlan(runs, parts, side, side_parts), file
 
 
@@ -314,13 +308,9 @@ def _build_entry(name: str, raw: torch.Tensor, is_param: bool, offset: int, mode
     return None
 
 
-def _matches_entry(raw: torch.Tensor, e: _SlabEntry, model_dtype: Optional[torch.dtype] = None) -> bool:
+def _matches_entry(raw: torch.Tensor, e: _SlabEntry, model_dtype: torch.dtype) -> bool:
     if e.quant is None:
-        if type(raw) is not torch.Tensor or raw.shape != e.shape:
-            return False
-        if model_dtype is not None and model_dtype != e.dtype:
-            return False
-        return True
+        return type(raw) is torch.Tensor and raw.shape == e.shape and model_dtype == e.dtype
     if not _is_quantized_tensor(raw):
         return False
     q = e.quant
@@ -449,21 +439,25 @@ class _RingBlockCallable:
         return getattr(ring._layers[idx], name)
 
 
+def _stop_reader_thread(reader_ctl: list[Any]) -> None:
+    stop, free, thread = reader_ctl
+    reader_ctl[:] = [None, None, None]
+    if stop is None:
+        return
+    stop.set()
+    for q in free:
+        q.put(None)
+    if thread is not threading.current_thread():
+        thread.join()
+
+
 def _finalize_ring(
     leaves: list[list[tuple[nn.Module, str]]],
     entries: list[_SlabEntry],
     reader_ctl: list[Any],
 ) -> None:
     """Stop any lingering disk-reader thread and drop layer weight views on GC."""
-    stop, free, thread = reader_ctl[0], reader_ctl[1], reader_ctl[2]
-    reader_ctl[0] = reader_ctl[1] = reader_ctl[2] = None
-    if stop is not None:
-        stop.set()
-    if free is not None:
-        for q in free:
-            q.put(None)
-    if thread is not None and thread.is_alive() and thread is not threading.current_thread():
-        thread.join(timeout=5.0)
+    _stop_reader_thread(reader_ctl)
     empty = [_as_binding(torch.empty(0, dtype=e.dtype), e.is_param) for e in entries]
     for layer_leaves in leaves:
         for (parent, leaf), e, t in zip(layer_leaves, entries, empty):
@@ -570,9 +564,8 @@ class StrataRingModuleList(nn.Module):
                 gc.collect()
                 if _libc_trim is not None:
                     _libc_trim(0)
-        # Disk tier: one unbuffered handle and two pinned staging buffers filled by an I/O thread.
-        # Mutable boxes hold handle and reader controls so the GC finalizer can clean them up without
-        # capturing a strong reference to `self`.
+        # Disk tier: two staging buffers filled by a reader thread. The finalizer stops it through
+        # `_reader_ctl` without a strong reference to `self`.
         self._disk_file: Any = None  # ComfyUI TensorFileSlice of the checkpoint that disk-tier blocks read from
         self._staging: list[torch.Tensor] = []
         self._disk_order: list[int] = []
@@ -581,9 +574,6 @@ class StrataRingModuleList(nn.Module):
         self._gpu_ready: bool = False
         self._host_ready: bool = False
         self._target_pinned_blocks: Optional[int] = max_pinned_blocks
-        self.max_pinned_blocks: int = -1
-        self._unbacked_over_budget: int = 0
-        self._other_shard_over_budget: int = 0
         self._finalizer = weakref.finalize(
             self,
             _finalize_ring,
@@ -633,21 +623,19 @@ class StrataRingModuleList(nn.Module):
     def __len__(self) -> int:
         return self._n_layers
 
-    def set_pinned_budget(self, max_pinned_blocks: Optional[int], *, force: bool = False) -> None:
+    def set_pinned_budget(self, max_pinned_blocks: Optional[int]) -> None:
         """Pin at most `max_pinned_blocks` interleaved blocks in host RAM and stream the other file-backed
         blocks from their checkpoint file on every step (None pins all). Re-tiers an already packed ring."""
         n_pinned = self._n_layers if max_pinned_blocks is None else max(0, min(self._n_layers, max_pinned_blocks))
         if n_pinned < self._n_layers or n_pinned * self.slab_bytes > mm.MAX_PINNED_MEMORY:
             # Stay within ComfyUI's pinned-RAM cap, keeping room for the two staging buffers
             n_pinned = min(n_pinned, int(max(0, mm.MAX_PINNED_MEMORY - 2 * self.slab_bytes) // self.slab_bytes))
-        if not force and self._host_ready and n_pinned == self.max_pinned_blocks:
+        if self._host_ready and n_pinned == self.max_pinned_blocks:
             return
         self._target_pinned_blocks = max_pinned_blocks
         self.max_pinned_blocks = n_pinned
         self.release_gpu()
         pinned_idx = _compute_interleaved_resident_indices(self._n_layers, n_pinned)
-        unbacked = 0
-        other_shard = 0
         if self._src and n_pinned < self._n_layers and not self._staging:
             # Before pinning blocks, so the staging buffers get pin budget first (a slab bounds a block's file runs)
             self._staging = [_alloc_staging(self.slab_bytes) for _ in range(2)]
@@ -655,8 +643,6 @@ class StrataRingModuleList(nn.Module):
         for i in sorted(range(self._n_layers), key=lambda i: i in pinned_idx):
             src = self._src.get(i)
             if src is None:
-                if i not in pinned_idx:
-                    unbacked += 1
                 continue
             raws = [(src[e.name], e) for e in self._entries]
             if i in pinned_idx and self._host_slabs[i] is not None:
@@ -670,12 +656,7 @@ class StrataRingModuleList(nn.Module):
                     self._disk_file = self._disk_file or built[1]
                     self._disk_plans[i] = built[0]
                     self._host_slabs[i] = None
-                    self._bind_host_layer(i)
                     continue
-                if built is None:
-                    unbacked += 1
-                else:
-                    other_shard += 1
             if self._host_slabs[i] is None:
                 slab = slab if slab is not None else _alloc_pinned_slab(self.slab_bytes)
                 for raw, e in raws:
@@ -683,17 +664,13 @@ class StrataRingModuleList(nn.Module):
                 self._host_slabs[i] = slab
                 self._disk_plans.pop(i, None)
 
-        self._unbacked_over_budget = unbacked
-        self._other_shard_over_budget = other_shard
         if not self._disk_plans:
             self._staging = []
         elif not self._staging:
             self._staging = [_alloc_staging(self.slab_bytes) for _ in range(2)]
-        first_pinned = next((s for s in self._host_slabs if s is not None), None)
-        if first_pinned is None and self._staging:
-            first_pinned = self._staging[0]
-        self.is_pinned_dma: bool = bool(first_pinned is not None and first_pinned.is_pinned())
-        self.is_page_aligned: bool = bool(first_pinned is not None and first_pinned.data_ptr() % 4096 == 0)
+        host = [s for s in self._host_slabs if s is not None] + self._staging
+        self.is_pinned_dma: bool = bool(host) and all(s.is_pinned() for s in host)
+        self.is_page_aligned: bool = bool(host) and host[0].data_ptr() % 4096 == 0
         self._host_ready = True
         self._bind_host()
 
@@ -701,9 +678,8 @@ class StrataRingModuleList(nn.Module):
         # `blocks.N` resolves to layer N's module, so ComfyUI object patches such as `blocks.N.forward` apply
         if name.isascii() and name.isdigit():
             idx = int(name)
-            if 0 <= idx < self._n_layers:
+            if idx < self._n_layers:
                 return self._layers[idx]
-            raise AttributeError(f"'{type(self).__name__}' object has no attribute '{name}'")
         return super().__getattr__(name)
 
     def _save_to_state_dict(
@@ -747,18 +723,15 @@ class StrataRingModuleList(nn.Module):
         for (parent, leaf), e, t in zip(self._leaves[idx], self._entries, binding):
             (parent._parameters if e.is_param else parent._buffers)[leaf] = t
 
-    def _bind_host_layer(self, idx: int) -> None:
-        # Prefer the original checkpoint tensors, so a stock load of these blocks (bypassed node, another
-        # branch) sees exactly the loader's weights, file tags included
-        if idx in self._src:
-            self._bind_layer(idx, [_as_binding(self._src[idx][e.name], e.is_param) for e in self._entries])
-        else:
-            self._bind_layer(idx, self._slab_binding(self._host_slabs[idx]))
-
     def _bind_host(self) -> None:
         """Bind every layer to its unpatched CPU weights and restore ComfyUI's module attrs (the at-rest state)."""
         for i in range(self._n_layers):
-            self._bind_host_layer(i)
+            # Prefer the original checkpoint tensors, so a stock load of these blocks (bypassed node, another
+            # branch) sees exactly the loader's weights, file tags included
+            if i in self._src:
+                self._bind_layer(i, [_as_binding(self._src[i][e.name], e.is_param) for e in self._entries])
+            else:
+                self._bind_layer(i, self._slab_binding(self._host_slabs[i]))
         if self._saved_run_attrs is not None:
             for sub, name, value in self._saved_run_attrs:
                 if value is _MISSING:
@@ -810,7 +783,7 @@ class StrataRingModuleList(nn.Module):
         if enable_timing is not None:
             self._enable_timing = enable_timing
         if not self._host_ready:
-            self.set_pinned_budget(self._target_pinned_blocks, force=True)
+            self.set_pinned_budget(self._target_pinned_blocks)
 
         # Determine target resident block count
         target_resident = 0
@@ -925,10 +898,8 @@ class StrataRingModuleList(nn.Module):
             torch.cuda.empty_cache()
 
     def release_disk_buffers(self) -> None:
-        """Free GPU slabs plus disk-tier staging/side buffers and close the checkpoint handle.
-
-        Pinned RAM slabs stay warm; disk buffers and handle are rebuilt lazily on the next `ensure_gpu_ready()`.
-        """
+        """Free GPU slabs plus disk-tier staging/side buffers; pinned RAM slabs stay warm. Disk buffers are
+        rebuilt lazily on the next `ensure_gpu_ready()`."""
         self.release_gpu()
         if self._disk_plans or self._staging:
             self._disk_plans.clear()
@@ -947,9 +918,7 @@ class StrataRingModuleList(nn.Module):
         """Free both GPU VRAM slabs and pinned host slabs."""
         self.release_gpu()
         # Layer modules may outlive the ring (object patches, closures): drop their views into host memory
-        empty = [_as_binding(torch.empty(0, dtype=e.dtype), e.is_param) for e in self._entries]
-        for i in range(self._n_layers):
-            self._bind_layer(i, empty)
+        self._finalizer()
         self._host_slabs = []
         self._disk_plans.clear()
         self._src.clear()
@@ -1089,27 +1058,19 @@ class StrataRingModuleList(nn.Module):
         for q in self._free:
             q.put(torch.cuda.Event())
         self._staged: queue.SimpleQueue = queue.SimpleQueue()
-        self._reader_stop = threading.Event()
+        stop = threading.Event()
         self._reader = threading.Thread(
             target=StrataRingModuleList._reader_loop,
-            args=(weakref.ref(self), pos, self._free, self._staged, self._reader_stop),
+            args=(weakref.ref(self), pos, self._free, self._staged, stop),
             daemon=True,
         )
-        self._reader_ctl[0] = self._reader_stop
-        self._reader_ctl[1] = self._free
-        self._reader_ctl[2] = self._reader
+        self._reader_ctl[:] = [stop, self._free, self._reader]
         self._reader.start()
 
     def _stop_reader(self) -> None:
-        self._reader_ctl[0] = None
-        self._reader_ctl[1] = None
-        self._reader_ctl[2] = None
         if self._reader is None:
             return
-        self._reader_stop.set()
-        for q in self._free:
-            q.put(None)
-        self._reader.join()
+        _stop_reader_thread(self._reader_ctl)
         self._reader = None
         if self._dma_stream is not None:
             self._dma_stream.synchronize()

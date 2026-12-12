@@ -89,21 +89,6 @@ def _discover_or_attach_rings(
             budget = max(0, budget - (len(ring) - n_disk) * ring.slab_bytes)
         if verb is None:
             continue
-        if n_disk < len(ring) - ring.max_pinned_blocks:
-            reasons = []
-            if ring._unbacked_over_budget:
-                reasons.append(
-                    f"{ring._unbacked_over_budget} not file-backed (disk streaming needs ComfyUI DynamicVRAM loading)"
-                )
-            if ring._other_shard_over_budget:
-                reasons.append(
-                    f"{ring._other_shard_over_budget} in another checkpoint shard (disk streaming supports single-file checkpoints)"
-                )
-            reason_str = "; ".join(reasons) or "their weights could not be streamed from disk"
-            logger.info(
-                f"[StrataRing] {len(ring) - ring.max_pinned_blocks - n_disk} blocks over max_pinned_ram_gb were pinned anyway: "
-                f"{reason_str}",
-            )
         q_tag = " [quantized]" if ring.has_quantized_weights else ""
         disk_tag = f", {n_disk} streamed from disk" if n_disk else ""
         dma_tag = "PINNED_DMA" if ring.is_pinned_dma else "UNPINNED"
@@ -220,42 +205,28 @@ def _compile_layer_patch_fns(
             continue
         staged = list(patch_list) if stream_from_cpu else [_stage_patch_item_to_device(p, device) for p in patch_list]
 
-        def _make_patch(k: str, plist: list) -> Callable[[torch.Tensor], None]:
-            def _apply(weight_view: torch.Tensor) -> None:
-                patched = comfy.lora.calculate_weight(plist, weight_view, k, intermediate_dtype=weight_view.dtype)
-                if patched is not weight_view:
-                    weight_view.copy_(patched)
+        # Quantized weights: like ComfyUI's dynamic LoRA cast, patch the dequantized weight and requantize it in place
+        # (recalculated scales, stochastic rounding seeded by the module name), so quantized kernels such as
+        # H3 Optimizations' ConvRot INT8 keep receiving a quantized weight. Plain fp8: like patch_weight_to_device,
+        # LoRA math in the LoRA compute dtype, then per-key seeded stochastic rounding back to fp8.
+        fp8 = entry.quant is None and entry.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+        compute_dtype = comfy.model_management.lora_compute_dtype(device) if fp8 else None
+        seed = comfy.utils.string_to_seed(key if fp8 else key.rsplit(".", 1)[0])
+
+        def _make_patch(k: str, plist: list, quant: bool, compute_dtype: Optional[torch.dtype], seed: int) -> Callable[[torch.Tensor], None]:
+            def _apply(view: torch.Tensor) -> None:
+                w = view.dequantize() if quant else view.to(compute_dtype) if compute_dtype else view
+                w = comfy.lora.calculate_weight(plist, w, k, intermediate_dtype=w.dtype)
+                if quant:
+                    w = view.requantize_from_float(w, scale="recalculate", stochastic_rounding=seed)
+                elif compute_dtype:
+                    w = comfy.float.stochastic_rounding(w, view.dtype, seed=seed)
+                if w is not view:
+                    view.copy_(w)
 
             return _apply
 
-        fn = _make_patch(key, staged)
-        if entry.quant is not None:
-            # Like ComfyUI's dynamic LoRA cast: patch the dequantized weight, then requantize it in place with
-            # recalculated scales and stochastic rounding seeded by the module name, so quantized kernels
-            # (e.g. H3 Optimizations' ConvRot INT8) keep receiving a quantized weight
-            seed = comfy.utils.string_to_seed(key.rsplit(".", 1)[0])
-
-            def _make_requant(patch: Callable[[torch.Tensor], None], seed: int) -> Callable[[torch.Tensor], None]:
-                def _apply_requant(qt: torch.Tensor) -> None:
-                    w = qt.dequantize()
-                    patch(w)
-                    qt.copy_(qt.requantize_from_float(w, scale="recalculate", stochastic_rounding=seed))
-
-                return _apply_requant
-
-            fn = _make_requant(fn, seed)
-        elif entry.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
-            # Like ComfyUI's patch_weight_to_device: LoRA math in its LoRA compute dtype, then per-key seeded
-            # stochastic rounding back to fp8 (one transient compute-dtype copy of the weight)
-            def _make_fp8(patch: Callable[[torch.Tensor], None], seed: int, dtype: torch.dtype) -> Callable[[torch.Tensor], None]:
-                def _apply_fp8(weight_view: torch.Tensor) -> None:
-                    w = weight_view.to(dtype)
-                    patch(w)
-                    weight_view.copy_(comfy.float.stochastic_rounding(w, weight_view.dtype, seed=seed))
-
-                return _apply_fp8
-
-            fn = _make_fp8(fn, comfy.utils.string_to_seed(key), comfy.model_management.lora_compute_dtype(device))
+        fn = _make_patch(key, staged, entry.quant is not None, compute_dtype, seed)
         compiled.setdefault(layer_idx, []).append((param_name, fn))
 
     return compiled

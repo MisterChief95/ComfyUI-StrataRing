@@ -548,10 +548,13 @@ def test_mid_step_interrupt_and_recovery() -> None:
         y_ref = _run_reference(copy.deepcopy(ref_blocks).cuda(), x, steps=2)
 
     check = mm.throw_exception_if_processing_interrupted
-    blocks, f, path = _make_file_backed_blocks(ref_blocks)
+    files = []
     try:
         for max_pinned in (None, 3):
-            ring = StrataRingModuleList(copy.deepcopy(blocks), device="cuda", enable_timing=False, max_pinned_blocks=max_pinned)
+            blocks, f, path = _make_file_backed_blocks(ref_blocks)
+            files.append((f, path))
+            ring = StrataRingModuleList(blocks, device="cuda", enable_timing=False, max_pinned_blocks=max_pinned)
+            assert bool(ring._disk_plans) == (max_pinned is not None)
             ring.ensure_gpu_ready(cache_vram_gb=0.0)
             mm.interrupt_current_processing(True)
             calls = [0]
@@ -577,8 +580,9 @@ def test_mid_step_interrupt_and_recovery() -> None:
     finally:
         mm.throw_exception_if_processing_interrupted = check
         mm.interrupt_current_processing(False)
-        f.close()
-        os.remove(path)
+        for f, path in files:
+            f.close()
+            os.remove(path)
     print("PASS: test_mid_step_interrupt_and_recovery (pinned & disk tiers, mid-step Cancel, exact 0.0 diff)")
 
 

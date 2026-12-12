@@ -62,7 +62,7 @@ def _discover_or_attach_rings(
     Already packed rings are re-tiered when the budget changes.
     """
     rings: dict[str, StrataRingModuleList] = {}
-    cached = _DM_RING_CACHE.setdefault(dm, {})
+    cached = _DM_RING_CACHE.get(dm, {})
     budget = None if max_pinned_ram_gb is None else int(max_pinned_ram_gb * (1024 ** 3))
     for attr in _CANDIDATE_BLOCK_ATTRS:
         obj = getattr(dm, attr, None)
@@ -106,6 +106,7 @@ def _discover_or_attach_rings(
         raise RuntimeError(
             f"[StrataRing] No compatible homogeneous DiT ModuleList found on {type(dm).__name__}."
         )
+    _DM_RING_CACHE[dm] = cached
     return rings
 
 

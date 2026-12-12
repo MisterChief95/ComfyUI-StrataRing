@@ -349,7 +349,7 @@ def inspect_homogeneous_module_list(
     offset = 0
     for name, p in blocks[0].named_parameters():
         parent, leaf = _get_parent_and_leaf(blocks[0], name)
-        built = _build_entry(name, p.data, True, offset, getattr(parent, leaf + "_comfy_model_dtype", p.dtype))
+        built = _build_entry(name, p.data, True, offset, (getattr(parent, leaf + "_comfy_model_dtype", None) or p.dtype))
         if built is None:
             return None
         entry, offset = built
@@ -358,7 +358,7 @@ def inspect_homogeneous_module_list(
         if b is None:
             continue
         parent, leaf = _get_parent_and_leaf(blocks[0], name)
-        built = _build_entry(name, b, False, offset, getattr(parent, leaf + "_comfy_model_dtype", b.dtype))
+        built = _build_entry(name, b, False, offset, (getattr(parent, leaf + "_comfy_model_dtype", None) or b.dtype))
         if built is None:
             return None
         entry, offset = built
@@ -389,7 +389,7 @@ def inspect_homogeneous_module_list(
             target_dtype = None
             if e.quant is None:
                 parent, leaf = _get_parent_and_leaf(blk, e.name)
-                target_dtype = getattr(parent, leaf + "_comfy_model_dtype", raw.dtype)
+                target_dtype = getattr(parent, leaf + "_comfy_model_dtype", None) or raw.dtype
             if not _matches_entry(raw, e, target_dtype):
                 return None
 
@@ -415,10 +415,7 @@ class _RingBlockCallable:
     def _get_ring(self) -> "StrataRingModuleList":
         ring = object.__getattribute__(self, "_ring_ref")()
         if ring is None:
-            idx = object.__getattribute__(self, "_idx")
-            raise RuntimeError(
-                f"StrataRing block proxy {idx} was accessed after its StrataRingModuleList was released"
-            )
+            raise RuntimeError("[StrataRing] Attempted to call block proxy after StrataRingModuleList was released.")
         return ring
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
@@ -632,17 +629,17 @@ class StrataRingModuleList(nn.Module):
         if stream:
             # Stay within ComfyUI's pinned-RAM cap, keeping room for the two staging buffers
             n_pinned = min(n_pinned, int(max(0, mm.MAX_PINNED_MEMORY - 2 * self.slab_bytes) // self.slab_bytes))
-        if self._host_ready and n_pinned == self.max_pinned_blocks:
+        if self._host_ready and n_pinned == self.max_pinned_blocks and stream == (self._target_pinned_blocks is not None):
             return
         self._target_pinned_blocks = max_pinned_blocks
         self.max_pinned_blocks = n_pinned
         self.release_gpu()
         pinned_idx = _compute_interleaved_resident_indices(self._n_layers, n_pinned)
-        if stream and self._src and n_pinned < self._n_layers and not self._staging:
-            # Before pinning blocks, so the staging buffers get pin budget first (a slab bounds a block's file runs)
-            self._staging = [_alloc_staging(self.slab_bytes) for _ in range(2)]
-        # Demote first, so each demoted slab is unmapped before promoted slabs and staging buffers are allocated
+        # Demote first, so demoted slabs are unpinned before the staging buffers and promoted slabs are pinned
         for i in sorted(range(self._n_layers), key=lambda i: i in pinned_idx):
+            if stream and i in pinned_idx and self._src and n_pinned < self._n_layers and not self._staging:
+                # Staging gets pin budget before blocks do (a slab bounds a block's file runs)
+                self._staging = [_alloc_staging(self.slab_bytes) for _ in range(2)]
             src = self._src.get(i)
             if src is None:
                 continue
@@ -1010,7 +1007,7 @@ class StrataRingModuleList(nn.Module):
             dst[d_off : d_off + n].copy_(plan.side[s_off : s_off + n], non_blocking=True)
         # The reader may refill staging k only after these copies have run
         freed = torch.cuda.Event()
-        freed.record()
+        freed.record(self._dma_stream)
         self._free[k].put(freed)
 
     @staticmethod
@@ -1192,21 +1189,23 @@ class StrataRingModuleList(nn.Module):
         compute_stream = torch.cuda.current_stream(self._device)
         blk = self._layers[idx]
         self._bind_layer(idx, self._slot_bindings[slot])
-        if self._enable_timing:
-            cs = torch.cuda.Event(enable_timing=True)
-            ce = torch.cuda.Event(enable_timing=True)
-            cs.record(compute_stream)
-            if self._layer_patch_fns:
-                self._apply_slot_patches(slot, idx)
-            out = blk(*args, **kwargs)
-            ce.record(compute_stream)
-            self._comp_events.append((cs, ce))
-        else:
-            if self._layer_patch_fns:
-                self._apply_slot_patches(slot, idx)
-            out = blk(*args, **kwargs)
-        self._comp_done[slot].record(compute_stream)
-        return out
+        try:
+            if self._enable_timing:
+                cs = torch.cuda.Event(enable_timing=True)
+                ce = torch.cuda.Event(enable_timing=True)
+                cs.record(compute_stream)
+                if self._layer_patch_fns:
+                    self._apply_slot_patches(slot, idx)
+                out = blk(*args, **kwargs)
+                ce.record(compute_stream)
+                self._comp_events.append((cs, ce))
+            else:
+                if self._layer_patch_fns:
+                    self._apply_slot_patches(slot, idx)
+                out = blk(*args, **kwargs)
+            return out
+        finally:
+            self._comp_done[slot].record(compute_stream)
 
     def get_stats(self, wall_sampling_s: float) -> dict[str, Any]:
         if not self._gpu_ready and not self._comp_events:

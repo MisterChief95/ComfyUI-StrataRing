@@ -389,6 +389,9 @@ class StrataRingOffload:
         if m.is_dynamic():
             # The ring streams the blocks itself: release RAM pins a stock run left on them
             m.partially_unload_ram(1e32)
+        for ring in _DM_RING_CACHE.get(dm, {}).values():
+            # Pinning below can free the previous prompt's clone, whose detach must not release this re-tier
+            _RING_OWNERS[ring] = weakref.ref(m)
         rings = _discover_or_attach_rings(dm, device=load_device, max_pinned_ram_gb=max_pinned_ram_gb if m.fast_disk else None)
         ring_attrs = tuple(rings.keys())
         # Swap the block lists for this patcher only; ComfyUI restores the originals for other clones

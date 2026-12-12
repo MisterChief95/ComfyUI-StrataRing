@@ -789,13 +789,12 @@ class StrataRingModuleList(nn.Module):
             )
         if cache_vram_gb < 0.0:
             effective_free = free_vram_bytes + self.active_vram_bytes
-            base_needed = 2 * self.slab_bytes + int(vram_headroom_gb * (1024 ** 3))
-            spare = max(0, effective_free - base_needed)
-            target_resident = min(self._n_layers, int(spare // self.slab_bytes))
-            # If all blocks except 1 fit, check whether all N fit (saves a ring slot!)
-            if target_resident == self._n_layers - 1:
-                if effective_free >= self._n_layers * self.slab_bytes + int(vram_headroom_gb * (1024 ** 3)):
-                    target_resident = self._n_layers
+            headroom_bytes = int(vram_headroom_gb * (1024 ** 3))
+            # N, N-1 and N-2 residents all cost N slabs (0, 1 or 2 ring slots), so take all N when they fit
+            if effective_free >= self._n_layers * self.slab_bytes + headroom_bytes:
+                target_resident = self._n_layers
+            else:
+                target_resident = int(max(0, effective_free - 2 * self.slab_bytes - headroom_bytes) // self.slab_bytes)
         elif cache_vram_gb > 0.0:
             budget_bytes = int(cache_vram_gb * (1024 ** 3))
             # Safety cap against actual free VRAM so manual_gb never OOMs

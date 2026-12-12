@@ -394,6 +394,8 @@ class StrataRingOffload:
             _RING_OWNERS[ring] = weakref.ref(m)
         rings = _discover_or_attach_rings(dm, device=load_device, max_pinned_ram_gb=max_pinned_ram_gb if m.fast_disk else None)
         ring_attrs = tuple(rings.keys())
+        for ring in rings.values():  # a freshly packed ring too, so its host buffers are released on detach
+            _RING_OWNERS[ring] = weakref.ref(m)
         # Swap the block lists for this patcher only; ComfyUI restores the originals for other clones
         for attr, ring in rings.items():
             m.add_object_patch(f"diffusion_model.{attr}", ring)
@@ -414,10 +416,14 @@ class StrataRingOffload:
 
         t_start = [0.0]
 
-        def _prepare_rings(patcher: Any, device: Optional[torch.device] = None) -> None:
-            dev = device if (device is not None and device.type == "cuda") else load_device
-            # Also catch any LoRA attached downstream of StrataRingOffload
+        def _prepare_rings(patcher: Any) -> None:
+            dev = load_device
+            # Also catch any LoRA attached downstream of StrataRingOffload. load() already ran without them (ComfyUI
+            # never sees the ring's blocks), so keep its weights marked current rather than dirty for the next prompt.
+            loaded_uuid = patcher.patches_uuid
             _take_ring_patches(patcher, ring_attrs)
+            if patcher.model.current_weight_patches_uuid == loaded_uuid:
+                patcher.model.current_weight_patches_uuid = patcher.patches_uuid
             saved_patches = patcher.model_options["_strata_ring_patches"]
             fingerprint = patcher.model_options["_strata_ring_fingerprint"]
 
@@ -456,10 +462,6 @@ class StrataRingOffload:
                     # Counts VRAM that DynamicVRAM can evict from idle models, but not this model's own weights
                     free_vram_bytes=max(0, patcher.get_free_memory(dev) - (patcher.loaded_size() - patcher.model.model_loaded_weight_memory)),
                 )
-
-        def _on_load(patcher: Any, device_to: Any, *args: Any, **kwargs: Any) -> None:
-            dev = device_to if isinstance(device_to, torch.device) and device_to.type == "cuda" else load_device
-            _prepare_rings(patcher, device=dev)
 
         def _on_pre_run(patcher: Any) -> None:
             _prepare_rings(patcher)
@@ -503,14 +505,12 @@ class StrataRingOffload:
 
         # Replace any prior StrataRing callbacks cleanly on this clone
         for cb_type in (
-            CallbacksMP.ON_LOAD,
             CallbacksMP.ON_PRE_RUN,
             CallbacksMP.ON_CLEANUP,
             CallbacksMP.ON_DETACH,
         ):
             m.remove_callbacks_with_key(cb_type, "strata_ring")
 
-        m.add_callback_with_key(CallbacksMP.ON_LOAD, "strata_ring", _on_load)
         m.add_callback_with_key(CallbacksMP.ON_PRE_RUN, "strata_ring", _on_pre_run)
         m.add_callback_with_key(CallbacksMP.ON_CLEANUP, "strata_ring", _on_cleanup)
         m.add_callback_with_key(CallbacksMP.ON_DETACH, "strata_ring", _on_detach)

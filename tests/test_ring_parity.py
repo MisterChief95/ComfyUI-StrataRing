@@ -99,6 +99,20 @@ def test_pure_and_hybrid_parity_even_and_odd() -> None:
     print("PASS: test_pure_and_hybrid_parity_even_and_odd (even & odd N, 0..N resident, __getitem__, release/reacquire)")
 
 
+def test_auto_hybrid_sizing() -> None:
+    """auto_hybrid takes all N blocks once they fit, since N-1 and N-2 residents cost the same N slabs."""
+    device = torch.device("cuda")
+    n = 6
+    ring = StrataRingModuleList(nn.ModuleList([_ToyBlock(256).to(torch.bfloat16) for _ in range(n)]), device=device)
+    slab = ring.slab_bytes
+    for free, expected in ((n * slab, n), ((n + 1) * slab - 1, n), (n * slab - 1, n - 3), (3 * slab, 1), (2 * slab - 1, 0)):
+        ring.release_gpu()
+        got = ring.ensure_gpu_ready(device=device, cache_vram_gb=-1.0, vram_headroom_gb=0.0, free_vram_bytes=free)
+        assert got == expected == len(ring._resident_indices), f"free={free / slab:.3f} slabs: {got} resident, expected {expected}"
+    ring.release_all()
+    print("PASS: test_auto_hybrid_sizing (all-resident boundary, partial, none)")
+
+
 def test_immutable_base_and_lora_switching() -> None:
     torch.manual_seed(123)
     device = torch.device("cuda")
@@ -1062,6 +1076,7 @@ def test_hardening() -> None:
 if __name__ == "__main__":
     t0 = time.perf_counter()
     test_pure_and_hybrid_parity_even_and_odd()
+    test_auto_hybrid_sizing()
     test_immutable_base_and_lora_switching()
     test_minimax_h3_ltx2_prefetch_queue_pattern()
     test_quantized_tensor_int8_convrot_parity_and_lora()

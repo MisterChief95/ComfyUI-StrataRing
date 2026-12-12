@@ -338,18 +338,6 @@ class StrataRingOffload:
                         "tooltip": "Log per-generation DMA hiding percentage, compute vs transfer time, and VRAM usage.",
                     },
                 ),
-                "disk_streaming": (
-                    "BOOLEAN",
-                    {
-                        "default": True,
-                        "tooltip": (
-                            "Read blocks beyond max_pinned_ram_gb from the checkpoint file each step (through ComfyUI's "
-                            "comfy-aimdo reader) instead of pinning the whole model in host RAM. Hides behind compute "
-                            "when a block computes slower than it reads, e.g. long or high-res video. Needs DynamicVRAM. "
-                            "Off pins blocks up to ComfyUI's pinned-memory limit and streams the rest from disk."
-                        ),
-                    },
-                ),
                 "max_pinned_ram_gb": (
                     "FLOAT",
                     {
@@ -358,8 +346,9 @@ class StrataRingOffload:
                         "max": 1024.0,
                         "step": 0.5,
                         "tooltip": (
-                            "With disk_streaming on: pin at most this many GB of blocks in host RAM and stream the "
-                            "rest from disk. 0 streams every block from disk."
+                            "When ComfyUI streams this model from disk (fast_disk), pin up to this many GB of blocks in "
+                            "RAM for faster transfers; the rest are read from the checkpoint each step. 0 = lowest RAM. "
+                            "Otherwise every block stays in RAM, pinned up to ComfyUI's limit."
                         ),
                     },
                 ),
@@ -384,7 +373,6 @@ class StrataRingOffload:
         vram_headroom_gb: float = 3.5,
         free_vram_after_sampling: bool = True,
         log_stats: bool = True,
-        disk_streaming: bool = True,
         max_pinned_ram_gb: float = 0.0,
     ) -> tuple[Any]:
         import comfy.model_management as mm
@@ -400,7 +388,7 @@ class StrataRingOffload:
         if m.is_dynamic():
             # The ring streams the blocks itself: release RAM pins a stock run left on them
             m.partially_unload_ram(1e32)
-        rings = _discover_or_attach_rings(dm, device=load_device, max_pinned_ram_gb=max_pinned_ram_gb if disk_streaming else None)
+        rings = _discover_or_attach_rings(dm, device=load_device, max_pinned_ram_gb=max_pinned_ram_gb if m.fast_disk else None)
         ring_attrs = tuple(rings.keys())
         # Swap the block lists for this patcher only; ComfyUI restores the originals for other clones
         for attr, ring in rings.items():

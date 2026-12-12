@@ -922,8 +922,9 @@ def test_rebind_and_release_disk_buffers() -> None:
 
 
 def test_comfy_pin_budget() -> None:
-    """Pins go through ComfyUI's accounting: refused pins and the pinned-RAM cap demote blocks to disk,
-    `release_host_buffers()` returns every pin, and output stays bit-exact."""
+    """Pins go through ComfyUI's accounting: without a disk tier refused pins stay in pageable RAM, with one
+    refused pins and the pinned-RAM cap demote blocks to disk, `release_host_buffers()` returns every pin, and
+    output stays bit-exact."""
     import gc
     import os
 
@@ -954,12 +955,19 @@ def test_comfy_pin_budget() -> None:
         gc.collect()
         assert all(s is None for s in ring._host_slabs) and mm.TOTAL_PINNED_MEMORY == base
 
-        # ComfyUI refuses pins after the first two: the other blocks stream from disk, staging stays pageable
+        # ComfyUI refuses pins after the first two: without a disk tier the other blocks stay in pageable RAM,
+        # with one they stream from disk and staging stays pageable
         granted = [2]
         def refuse_after(t, evict_active=True):
             granted[0] -= 1
             return granted[0] >= 0 and pin_memory(t, evict_active)
         mm.pin_memory = refuse_after
+        check(ring)
+        assert not ring._disk_plans and sum(s.is_pinned() for s in ring._host_slabs) == 2 and not ring.is_pinned_dma
+        ring.release_host_buffers()
+        gc.collect()
+        granted[0] = 2
+        ring.set_pinned_budget(5)
         check(ring)
         assert len(ring._disk_plans) == 3 and mm.TOTAL_PINNED_MEMORY - base == 2 * ring.slab_bytes
         mm.pin_memory = pin_memory

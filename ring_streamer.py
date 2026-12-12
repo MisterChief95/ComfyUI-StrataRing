@@ -625,9 +625,11 @@ class StrataRingModuleList(nn.Module):
 
     def set_pinned_budget(self, max_pinned_blocks: Optional[int]) -> None:
         """Pin at most `max_pinned_blocks` interleaved blocks in host RAM and stream the other file-backed
-        blocks from their checkpoint file on every step (None pins all). Re-tiers an already packed ring."""
-        n_pinned = self._n_layers if max_pinned_blocks is None else max(0, min(self._n_layers, max_pinned_blocks))
-        if n_pinned < self._n_layers or n_pinned * self.slab_bytes > mm.MAX_PINNED_MEMORY:
+        blocks from their checkpoint file on every step. None keeps every block in RAM, pinned while ComfyUI
+        allows. Re-tiers an already packed ring."""
+        stream = max_pinned_blocks is not None
+        n_pinned = max(0, min(self._n_layers, max_pinned_blocks)) if stream else self._n_layers
+        if stream:
             # Stay within ComfyUI's pinned-RAM cap, keeping room for the two staging buffers
             n_pinned = min(n_pinned, int(max(0, mm.MAX_PINNED_MEMORY - 2 * self.slab_bytes) // self.slab_bytes))
         if self._host_ready and n_pinned == self.max_pinned_blocks:
@@ -636,7 +638,7 @@ class StrataRingModuleList(nn.Module):
         self.max_pinned_blocks = n_pinned
         self.release_gpu()
         pinned_idx = _compute_interleaved_resident_indices(self._n_layers, n_pinned)
-        if self._src and n_pinned < self._n_layers and not self._staging:
+        if stream and self._src and n_pinned < self._n_layers and not self._staging:
             # Before pinning blocks, so the staging buffers get pin budget first (a slab bounds a block's file runs)
             self._staging = [_alloc_staging(self.slab_bytes) for _ in range(2)]
         # Demote first, so each demoted slab is unmapped before promoted slabs and staging buffers are allocated
@@ -648,7 +650,7 @@ class StrataRingModuleList(nn.Module):
             if i in pinned_idx and self._host_slabs[i] is not None:
                 continue
             slab = _alloc_pinned_slab(self.slab_bytes) if i in pinned_idx else None
-            if slab is None or not slab.is_pinned():  # over budget, or ComfyUI refused the pin
+            if stream and (slab is None or not slab.is_pinned()):  # over budget, or ComfyUI refused the pin
                 if i in self._disk_plans:
                     continue
                 built = _build_disk_plan(raws)

@@ -109,8 +109,7 @@ StrataRing swaps the block list through a ModelPatcher object patch, so only the
 | `manual_cache_gb` | `0.0` | Extra VRAM budget (GB) for interleaved resident blocks when `vram_cache_mode = manual_gb`. |
 | `vram_headroom_gb` | `3.5` | VRAM kept free for activations, attention, and VAE in `auto_hybrid` mode. Video models (MiniMax, Wan, LTX, HunyuanVideo, CogVideo, Cosmos) are raised to at least `8.0`; use `pure_ring_min_vram` to go lower. |
 | `free_vram_after_sampling` | `True` | Frees GPU ring slabs immediately after `KSampler` finishes so VAE decode gets maximum VRAM. Pinned host slabs remain warm in CPU RAM (`0.00 s` repack on the next prompt). |
-| `disk_streaming` | `True` | Reads blocks beyond `max_pinned_ram_gb` from the checkpoint file each step through ComfyUI's `comfy-aimdo` reader instead of pinning the whole model in RAM. Needs DynamicVRAM (ComfyUI's default); without it every block is pinned. |
-| `max_pinned_ram_gb` | `0.0` | With `disk_streaming` on, pins up to this many GB of interleaved blocks in RAM and streams the rest. Raise it for short or low-res jobs where a block computes faster than it reads. |
+| `max_pinned_ram_gb` | `0.0` | When ComfyUI marks the model `fast_disk` (fast storage or `--fast-disk`), pins up to this many GB of interleaved blocks in RAM and streams the rest from the checkpoint through `comfy-aimdo`. Raise it for short or low-res jobs where a block computes faster than it reads. Ignored otherwise. |
 | `log_stats` | `True` | Prints a 1-line summary (`hidden_dma_pct`, compute vs DMA ms, resident blocks, ring VRAM) after sampling. |
 
 ### Supported Model Families
@@ -132,7 +131,7 @@ Automatically discovers any homogeneous DiT `ModuleList` using **plain BF16/FP16
 
 ## Requirements & Notes
 
-- **System RAM:** With `disk_streaming` (default) pinned RAM is `max_pinned_ram_gb` plus two staging blocks; the OS file cache may also hold the checkpoint, which Windows frees under pressure. With `disk_streaming` off, blocks are pinned up to ComfyUI's pinned-memory limit (40% of RAM on Windows) and the rest stream from disk. All pins go through ComfyUI's pin budget, and a full model unload returns them.
+- **System RAM:** With `fast_disk` pinned RAM is `max_pinned_ram_gb` plus two staging blocks; the OS file cache may also hold the checkpoint, which Windows frees under pressure. Without it (`--disable-fast-disk`, slow storage, or DynamicVRAM off) every block stays in RAM, pinned up to ComfyUI's pinned-memory limit (40% of RAM on Windows). All pins go through ComfyUI's pin budget, and a full model unload returns them.
 - **Core:** [`ring_streamer.py`](ring_streamer.py) pins host RAM through `comfy.model_management`; its disk tier uses `comfy-aimdo` and ComfyUI's checkpoint file tags.
 
 ## Credits & Inspiration

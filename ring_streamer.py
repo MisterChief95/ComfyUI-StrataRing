@@ -28,6 +28,7 @@ from __future__ import annotations
 import ctypes
 import dataclasses
 import gc
+import logging
 import mmap
 import os
 import queue
@@ -805,9 +806,11 @@ class StrataRingModuleList(nn.Module):
             safe_budget = min(budget_bytes, max_safe_spare)
             target_resident = min(self._n_layers, int(safe_budget // self.slab_bytes))
 
-        # Disk-tier blocks are never VRAM-resident: residents come from the pinned RAM tier
+        # VRAM residents come from the disk tier first: a disk block costs the most to stream, while a pinned RAM
+        # block's copy already hides behind compute. Disk residents are read from the checkpoint once per allocation.
+        disk_tier = [i for i in range(self._n_layers) if i in self._disk_plans]
         ram_tier = [i for i in range(self._n_layers) if i not in self._disk_plans]
-        target_resident = min(target_resident, len(ram_tier))
+        target_resident = min(target_resident, self._n_layers)
 
         # Fast path: already allocated with identical resident count
         if self._gpu_ready and len(self._resident_indices) == target_resident:
@@ -822,7 +825,9 @@ class StrataRingModuleList(nn.Module):
         if self._gpu_ready:
             self.release_gpu()
 
-        self._resident_indices = {ram_tier[j] for j in _compute_interleaved_resident_indices(len(ram_tier), target_resident)}
+        n_disk_res = min(target_resident, len(disk_tier))
+        self._resident_indices = {disk_tier[j] for j in _compute_interleaved_resident_indices(len(disk_tier), n_disk_res)}
+        self._resident_indices |= {ram_tier[j] for j in _compute_interleaved_resident_indices(len(ram_tier), target_resident - n_disk_res)}
         self._stream_order = [i for i in range(self._n_layers) if i not in self._resident_indices]
         self._stream_pos = {idx: k for k, idx in enumerate(self._stream_order)}
 
@@ -836,12 +841,17 @@ class StrataRingModuleList(nn.Module):
 
         # Allocate and populate interleaved resident GPU slabs
         self._resident_slabs = {}
+        t_res = time.perf_counter()
         for idx in sorted(self._resident_indices):
             r_slab = torch.empty(self.slab_bytes, dtype=torch.uint8, device=self._device)
-            r_slab.copy_(self._host_slabs[idx], non_blocking=False)
+            self._load_base_into(r_slab, idx)
             self._resident_slabs[idx] = r_slab
             self._resident_bindings[idx] = self._slab_binding(r_slab)
             self._bind_layer(idx, self._resident_bindings[idx])
+        self.resident_load_s = time.perf_counter() - t_res
+        if self._resident_indices:
+            logging.getLogger("ComfyUI-StrataRing").info(f"[StrataRing] Loaded {len(self._resident_indices)} VRAM-resident blocks "
+                  f"({sum(i in self._disk_plans for i in self._resident_indices)} from disk) in {self.resident_load_s:.2f}s")
         self._apply_run_attrs()
 
         self._dma_stream = torch.cuda.Stream(device=self._device)
@@ -951,13 +961,35 @@ class StrataRingModuleList(nn.Module):
         if self._gpu_ready:
             self._sync_resident_patches()
 
+    def _load_base_into(self, dst: torch.Tensor, idx: int) -> None:
+        """Write block `idx`'s unpatched packed bytes into GPU slab `dst`: from its RAM slab, or for a disk-tier
+        block straight from its checkpoint tensors (no host staging copy)."""
+        host = self._host_slabs[idx]
+        if host is not None:
+            dst.copy_(host, non_blocking=False)
+            return
+        plan = self._disk_plans.get(idx)
+        if plan is not None and self._staging and self._disk_file is not None and self._reader is None:
+            # The disk tier's own path (comfy-aimdo reads into pinned staging), several times faster than
+            # faulting the mmap-backed checkpoint tensors in. Only while the reader thread is not using staging.
+            staging = self._staging[0]
+            self._read_block_runs(self._disk_file, plan.runs, staging)
+            for s_off, d_off, n in plan.parts:
+                dst[d_off : d_off + n].copy_(staging[s_off : s_off + n], non_blocking=False)
+            for s_off, d_off, n in plan.side_parts:
+                dst[d_off : d_off + n].copy_(plan.side[s_off : s_off + n], non_blocking=False)
+            return
+        src = self._src[idx]
+        for e in self._entries:
+            _pack_entry_into_slab(dst, src[e.name], e)
+
     def _sync_resident_patches(self) -> None:
         """Refresh GPU-resident blocks from immutable base host slabs + active patches."""
         if not self._resident_slabs:
             self._resident_patched_fingerprint = self._active_patch_fingerprint
             return
         for idx, r_slab in self._resident_slabs.items():
-            r_slab.copy_(self._host_slabs[idx], non_blocking=False)
+            self._load_base_into(r_slab, idx)
             patch_list = self._layer_patch_fns.get(idx)
             if patch_list:
                 for entry, fn in patch_list:

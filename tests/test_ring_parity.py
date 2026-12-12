@@ -660,7 +660,9 @@ def test_disk_tier_parity() -> None:
             assert f"{n_layers - 1}.fc1.weight" in ring.state_dict()
             for num_res in (0, 2):
                 cache_gb = (num_res * ring.slab_bytes + 4096) / (1024 ** 3) if num_res else 0.0
-                assert ring.ensure_gpu_ready(device=device, cache_vram_gb=cache_gb) == min(num_res, max_pinned)
+                # Residents come from the disk tier first, so they are not capped by the pinned count
+                assert ring.ensure_gpu_ready(device=device, cache_vram_gb=cache_gb) == num_res
+                assert all(i in ring._disk_plans for i in ring._resident_indices) or not ring._disk_plans
                 for _ in range(2):  # second pass reuses the reader's cross-generation lookahead
                     with torch.inference_mode():
                         h = x

@@ -1,7 +1,7 @@
 """Zero-stall 2-slot contiguous pinned ring-buffer streamer for PyTorch DiT models.
 
-Pure PyTorch + CUDA module with zero framework lock-in (ComfyUI integration lives
-in `nodes.py`). Designed to stream full-precision (BF16/FP16) DiT weights whose
+PyTorch + CUDA module; host RAM is pinned through ComfyUI's pin budget and the disk
+tier reads through comfy-aimdo (node integration lives in `nodes.py`). Designed to stream full-precision (BF16/FP16) DiT weights whose
 footprint exceeds GPU VRAM (e.g. 12–30 GB models on 8–12 GB GPUs) with near-100%
 PCIe DMA hiding and bit-exact parity.
 
@@ -37,6 +37,7 @@ import weakref
 from dataclasses import dataclass
 from typing import Any, Callable, Iterator, Optional
 
+import comfy.model_management as mm
 import comfy_aimdo.host_buffer
 import torch
 import torch.nn as nn
@@ -191,28 +192,38 @@ def _build_disk_plan(raws: list[tuple[torch.Tensor, _SlabEntry]]) -> Optional[tu
     return _DiskPlan(runs, parts, side, side_parts), file
 
 
+def _unpin(buf: Any, ptr: int, nbytes: int) -> None:
+    mm.unpin_memory(torch.frombuffer((ctypes.c_uint8 * nbytes).from_address(ptr), dtype=torch.uint8))
+
+
+def _pin(t: torch.Tensor, buf: Any) -> None:
+    """Pin `t` through ComfyUI, so its pinned-RAM cap and pin eviction count it. A refused pin leaves `t` pageable."""
+    if mm.ensure_pin_budget(t.nbytes) and mm.pin_memory(t):
+        # On `t` (not `buf`): THPVariable_dealloc clears weakrefs before dropping its storage, so this runs
+        # while still mapped, and the finalizer keeps `buf` alive until then
+        weakref.finalize(t, _unpin, buf, t.data_ptr(), t.nbytes)
+
+
 def _alloc_staging(nbytes: int) -> torch.Tensor:
-    """Pinned comfy-aimdo host buffer as a uint8 tensor, for `read_file_slice` disk reads."""
-    buf = comfy_aimdo.host_buffer.HostBuffer(nbytes, mark_cold=False)  # keep the OS file cache warm on Linux too
+    """comfy-aimdo host buffer as a uint8 tensor, for `read_file_slice` disk reads (pinned if ComfyUI allows)."""
+    buf = comfy_aimdo.host_buffer.HostBuffer(0, max_grow_size=nbytes, mark_cold=False)  # keep the OS file cache warm on Linux too
+    buf.extend(nbytes, register=False)
     arr = (ctypes.c_uint8 * nbytes).from_address(buf.get_raw_address())
     arr.hostbuf = buf  # views of the tensor keep the buffer alive
     t = torch.frombuffer(arr, dtype=torch.uint8)
     t.hostbuf = buf
+    _pin(t, buf)
     return t
 
 
 def _alloc_pinned_slab(nbytes: int) -> torch.Tensor:
     # pin_memory=True goes through torch's caching host allocator, which rounds every block up to a
     # power of two (a 370 MB slab costs 512 MB) and never returns freed blocks. torch.empty is no better on
-    # Windows, where mimalloc keeps freed slabs committed. Register an exact-size anonymous mapping instead:
-    # page-aligned, and unmapped as soon as the last tensor on it is freed.
+    # Windows, where mimalloc keeps freed slabs committed. Pin an exact-size anonymous mapping instead:
+    # page-aligned, and unmapped as soon as the last tensor on it is freed. Pageable if ComfyUI refuses the pin.
     buf = mmap.mmap(-1, nbytes) if os.name == "nt" else mmap.mmap(-1, nbytes, flags=mmap.MAP_PRIVATE)
     slab = torch.frombuffer(buf, dtype=torch.uint8)
-    if torch.cuda.cudart().cudaHostRegister(slab.data_ptr(), nbytes, 0) != torch.cuda.cudart().cudaError.success:
-        raise RuntimeError(f"cudaHostRegister failed for a {nbytes / 2 ** 20:.0f} MB slab")
-    # Attach finalizer to `slab` (not `buf`): CPython's mmap_dealloc unmaps before clearing weakrefs,
-    # whereas THPVariable_dealloc clears weakrefs before dropping Storage/mmap, so unregister runs while mapped.
-    weakref.finalize(slab, torch.cuda.cudart().cudaHostUnregister, slab.data_ptr())
+    _pin(slab, buf)
     return slab
 
 
@@ -620,6 +631,9 @@ class StrataRingModuleList(nn.Module):
         """Pin at most `max_pinned_blocks` interleaved blocks in host RAM and stream the other file-backed
         blocks from their checkpoint file on every step (None pins all). Re-tiers an already packed ring."""
         n_pinned = self._n_layers if max_pinned_blocks is None else max(0, min(self._n_layers, max_pinned_blocks))
+        if n_pinned < self._n_layers or n_pinned * self.slab_bytes > mm.MAX_PINNED_MEMORY:
+            # Stay within ComfyUI's pinned-RAM cap, keeping room for the two staging buffers
+            n_pinned = min(n_pinned, int(max(0, mm.MAX_PINNED_MEMORY - 2 * self.slab_bytes) // self.slab_bytes))
         if not force and self._host_ready and n_pinned == self.max_pinned_blocks:
             return
         self._target_pinned_blocks = max_pinned_blocks
@@ -628,6 +642,9 @@ class StrataRingModuleList(nn.Module):
         pinned_idx = _compute_interleaved_resident_indices(self._n_layers, n_pinned)
         unbacked = 0
         other_shard = 0
+        if self._src and n_pinned < self._n_layers and not self._staging:
+            # Before pinning blocks, so the staging buffers get pin budget first (a slab bounds a block's file runs)
+            self._staging = [_alloc_staging(self.slab_bytes) for _ in range(2)]
         # Demote first, so each demoted slab is unmapped before promoted slabs and staging buffers are allocated
         for i in sorted(range(self._n_layers), key=lambda i: i in pinned_idx):
             src = self._src.get(i)
@@ -636,7 +653,10 @@ class StrataRingModuleList(nn.Module):
                     unbacked += 1
                 continue
             raws = [(src[e.name], e) for e in self._entries]
-            if i not in pinned_idx:
+            if i in pinned_idx and self._host_slabs[i] is not None:
+                continue
+            slab = _alloc_pinned_slab(self.slab_bytes) if i in pinned_idx else None
+            if slab is None or not slab.is_pinned():  # over budget, or ComfyUI refused the pin
                 if i in self._disk_plans:
                     continue
                 built = _build_disk_plan(raws)
@@ -651,7 +671,7 @@ class StrataRingModuleList(nn.Module):
                 else:
                     other_shard += 1
             if self._host_slabs[i] is None:
-                slab = _alloc_pinned_slab(self.slab_bytes)
+                slab = slab if slab is not None else _alloc_pinned_slab(self.slab_bytes)
                 for raw, e in raws:
                     _pack_entry_into_slab(slab, raw, e)
                 self._host_slabs[i] = slab
@@ -659,13 +679,10 @@ class StrataRingModuleList(nn.Module):
 
         self._unbacked_over_budget = unbacked
         self._other_shard_over_budget = other_shard
-        if self._disk_plans:
-            staging_bytes = max(sum(r[1] for r in p.runs) for p in self._disk_plans.values())
-            if not self._staging or self._staging[0].numel() < staging_bytes:
-                self._staging = []
-                self._staging = [_alloc_staging(staging_bytes) for _ in range(2)]
-        else:
+        if not self._disk_plans:
             self._staging = []
+        elif not self._staging:
+            self._staging = [_alloc_staging(self.slab_bytes) for _ in range(2)]
         first_pinned = next((s for s in self._host_slabs if s is not None), None)
         if first_pinned is None and self._staging:
             first_pinned = self._staging[0]
@@ -914,6 +931,14 @@ class StrataRingModuleList(nn.Module):
             self._disk_plans.clear()
             self._staging = []
             self._host_ready = False
+
+    def release_host_buffers(self) -> None:
+        """`release_disk_buffers`, plus the pinned slabs of file-backed blocks; all rebuilt by the next `ensure_gpu_ready()`."""
+        self.release_disk_buffers()
+        for i in self._src:  # at rest these layers are bound to their checkpoint tensors, not the slab
+            if self._host_slabs[i] is not None:
+                self._host_slabs[i] = None
+                self._host_ready = False
 
     def release_all(self) -> None:
         """Free both GPU VRAM slabs and pinned host slabs."""

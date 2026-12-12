@@ -120,8 +120,8 @@ Automatically discovers any homogeneous DiT `ModuleList` using **plain BF16/FP16
 
 ## Requirements & Notes
 
-- **System RAM:** With `disk_streaming` (default) pinned RAM is `max_pinned_ram_gb` plus two staging blocks; the OS file cache may also hold the checkpoint, which Windows frees under pressure. With `disk_streaming` off, allow `model_size + 6 GB` free RAM for pinned host slabs.
-- **Core:** [`ring_streamer.py`](ring_streamer.py) has no `comfy` imports; its disk tier uses `comfy-aimdo` and ComfyUI's checkpoint file tags.
+- **System RAM:** With `disk_streaming` (default) pinned RAM is `max_pinned_ram_gb` plus two staging blocks; the OS file cache may also hold the checkpoint, which Windows frees under pressure. With `disk_streaming` off, blocks are pinned up to ComfyUI's pinned-memory limit (40% of RAM on Windows) and the rest stream from disk. All pins go through ComfyUI's pin budget, and a full model unload returns them.
+- **Core:** [`ring_streamer.py`](ring_streamer.py) pins host RAM through `comfy.model_management`; its disk tier uses `comfy-aimdo` and ComfyUI's checkpoint file tags.
 
 ## Credits & Inspiration
 

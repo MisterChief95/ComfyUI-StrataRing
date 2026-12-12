@@ -177,6 +177,7 @@ def _run(args: argparse.Namespace) -> None:
         m.cleanup()
         info.setdefault("run_step_s", []).append(info["step_s"])
         info["pinned_blocks"] = [r.max_pinned_blocks for r in rings.values()]
+        info["comfy_pinned_gb"] = [gb(mm.TOTAL_PINNED_MEMORY), gb(mm.MAX_PINNED_MEMORY)]  # [pinned, ComfyUI cap]
         info.setdefault("rss_after_run_gb", []).append(gb(rss()))
     if rings:
         before_priv = private()

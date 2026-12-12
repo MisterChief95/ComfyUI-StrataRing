@@ -769,6 +769,67 @@ def test_rebind_and_release_disk_buffers() -> None:
     print("PASS: test_rebind_and_release_disk_buffers (at-rest host binding, release_disk_buffers, exact 0.0 diff)")
 
 
+def test_comfy_pin_budget() -> None:
+    """Pins go through ComfyUI's accounting: refused pins and the pinned-RAM cap demote blocks to disk,
+    `release_host_buffers()` returns every pin, and output stays bit-exact."""
+    import gc
+    import os
+
+    mm = ring_mod.mm
+    torch.manual_seed(19)
+    device = torch.device("cuda")
+    dim = 1024
+    x = torch.randn(2, 16, dim, device=device, dtype=torch.bfloat16)
+    ref_blocks = nn.ModuleList([_ToyBlock(dim).to(torch.bfloat16) for _ in range(5)])
+    with torch.inference_mode():
+        y_ref = _run_reference(copy.deepcopy(ref_blocks).to(device), x, steps=2)
+
+    def check(ring):
+        ring.ensure_gpu_ready(device=device, cache_vram_gb=0.0)
+        with torch.inference_mode():
+            y = _run_reference(ring, x, steps=2)
+        assert (y - y_ref).abs().max().item() == 0.0
+
+    base = mm.TOTAL_PINNED_MEMORY
+    pin_memory, max_pinned = mm.pin_memory, mm.MAX_PINNED_MEMORY
+    blocks, f, path = _make_file_backed_blocks(ref_blocks)
+    try:
+        ring = StrataRingModuleList(blocks, device=device, enable_timing=False, max_pinned_blocks=None)
+        assert mm.TOTAL_PINNED_MEMORY - base == 5 * ring.slab_bytes and not ring._disk_plans
+        check(ring)
+
+        ring.release_host_buffers()
+        gc.collect()
+        assert all(s is None for s in ring._host_slabs) and mm.TOTAL_PINNED_MEMORY == base
+
+        # ComfyUI refuses pins after the first two: the other blocks stream from disk, staging stays pageable
+        granted = [2]
+        def refuse_after(t, evict_active=True):
+            granted[0] -= 1
+            return granted[0] >= 0 and pin_memory(t, evict_active)
+        mm.pin_memory = refuse_after
+        check(ring)
+        assert len(ring._disk_plans) == 3 and mm.TOTAL_PINNED_MEMORY - base == 2 * ring.slab_bytes
+        mm.pin_memory = pin_memory
+
+        # The cap keeps room for two staging buffers: 3.5 slabs of budget pin 1 block
+        ring.release_host_buffers()
+        gc.collect()
+        assert mm.TOTAL_PINNED_MEMORY == base
+        mm.MAX_PINNED_MEMORY = base + 3.5 * ring.slab_bytes  # staging and small side buffers take just over 2
+        check(ring)
+        assert ring.max_pinned_blocks == 1 and len(ring._disk_plans) == 4
+        ring.release_all()
+        del ring
+        gc.collect()
+        assert mm.TOTAL_PINNED_MEMORY == base
+    finally:
+        mm.pin_memory, mm.MAX_PINNED_MEMORY = pin_memory, max_pinned
+        f.close()
+        os.remove(path)
+    print("PASS: test_comfy_pin_budget (refused pins, pinned-RAM cap, release_host_buffers, exact 0.0 diff)")
+
+
 def test_hardening() -> None:
     """Verify __getattr__ bounds/ASCII, negative max_pinned_blocks clamp, mixed model_dtype rejection,
     and zero-byte side buffer guard."""
@@ -823,5 +884,6 @@ if __name__ == "__main__":
     test_finalizer_cleans_handle_reader_and_layers()
     test_disk_reader_error_recovery()
     test_rebind_and_release_disk_buffers()
+    test_comfy_pin_budget()
     test_hardening()
     print(f"ALL UNIT TESTS PASSED in {time.perf_counter() - t0:.2f}s")

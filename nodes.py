@@ -358,7 +358,8 @@ class StrataRingOffload:
                         "tooltip": (
                             "Read blocks beyond max_pinned_ram_gb from the checkpoint file each step (through ComfyUI's "
                             "comfy-aimdo reader) instead of pinning the whole model in host RAM. Hides behind compute "
-                            "when a block computes slower than it reads, e.g. long or high-res video. Needs DynamicVRAM."
+                            "when a block computes slower than it reads, e.g. long or high-res video. Needs DynamicVRAM. "
+                            "Off pins blocks up to ComfyUI's pinned-memory limit and streams the rest from disk."
                         ),
                     },
                 ),
@@ -512,7 +513,8 @@ class StrataRingOffload:
                 if not _owns(ring, patcher):
                     continue
                 ring.set_layer_patches(None, {})
-                ring.release_disk_buffers()
+                # A full unload also returns pinned RAM; switching clones keeps it warm
+                ring.release_host_buffers() if unpatch_all else ring.release_disk_buffers()
                 del _RING_OWNERS[ring]
 
         # Replace any prior StrataRing callbacks cleanly on this clone

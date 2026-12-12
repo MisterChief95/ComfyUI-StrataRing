@@ -1005,6 +1005,29 @@ def test_ring_freed_without_gc() -> None:
     print("PASS: test_ring_freed_without_gc (3 model switches, 0 cycles, all pins returned)")
 
 
+def test_staging_buffers_return_memory() -> None:
+    """Freed disk-staging buffers give their RAM back to the OS (comfy-aimdo keeps unregistered extents otherwise)."""
+    import gc
+
+    import psutil
+
+    proc = psutil.Process()
+    used = lambda: getattr(proc.memory_info(), "private", 0) or proc.memory_info().rss  # noqa: E731
+    n = 256 * 2 ** 20
+    t = ring_mod._alloc_staging(n)
+    del t
+    gc.collect()
+    before = used()
+    for _ in range(3):
+        t = ring_mod._alloc_staging(n)
+        t.fill_(1)
+        del t
+        gc.collect()
+    grown = (used() - before) / 2 ** 20
+    assert grown < 64, f"Staging buffers kept {grown:.0f} MB after 3 x {n >> 20} MB alloc/free"
+    print(f"PASS: test_staging_buffers_return_memory ({grown:+.0f} MB after 3 alloc/free cycles)")
+
+
 def test_hardening() -> None:
     """Verify __getattr__ bounds/ASCII, negative max_pinned_blocks clamp, mixed model_dtype rejection,
     and zero-byte side buffer guard."""
@@ -1064,5 +1087,6 @@ if __name__ == "__main__":
     test_sparse_attention_block_patch_both_orderings()
     test_mid_step_interrupt_and_recovery()
     test_ring_freed_without_gc()
+    test_staging_buffers_return_memory()
     test_hardening()
     print(f"ALL UNIT TESTS PASSED in {time.perf_counter() - t0:.2f}s")

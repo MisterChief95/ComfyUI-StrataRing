@@ -196,12 +196,15 @@ def _unpin(buf: Any, ptr: int, nbytes: int) -> None:
     mm.unpin_memory(torch.frombuffer((ctypes.c_uint8 * nbytes).from_address(ptr), dtype=torch.uint8))
 
 
-def _pin(t: torch.Tensor, buf: Any) -> None:
+def _pin(t: torch.Tensor) -> bool:
     """Pin `t` through ComfyUI, so its pinned-RAM cap and pin eviction count it. A refused pin leaves `t` pageable."""
-    if mm.ensure_pin_budget(t.nbytes) and mm.pin_memory(t):
-        # On `t` (not `buf`): THPVariable_dealloc clears weakrefs before dropping its storage, so this runs
-        # while still mapped, and the finalizer keeps `buf` alive until then
-        weakref.finalize(t, _unpin, buf, t.data_ptr(), t.nbytes)
+    return mm.ensure_pin_budget(t.nbytes) and mm.pin_memory(t)
+
+
+def _free_staging(buf: Any, pinned: bool, nbytes: int) -> None:
+    if pinned:
+        _unpin(buf, buf.get_raw_address(), nbytes)
+    buf.truncate(0, do_unregister=False)  # comfy-aimdo frees an extend(register=False) region only on truncate
 
 
 def _alloc_staging(nbytes: int) -> torch.Tensor:
@@ -209,10 +212,10 @@ def _alloc_staging(nbytes: int) -> torch.Tensor:
     buf = comfy_aimdo.host_buffer.HostBuffer(0, max_grow_size=nbytes, mark_cold=False)  # keep the OS file cache warm on Linux too
     buf.extend(nbytes, register=False)
     arr = (ctypes.c_uint8 * nbytes).from_address(buf.get_raw_address())
-    arr.hostbuf = buf  # views of the tensor keep the buffer alive
     t = torch.frombuffer(arr, dtype=torch.uint8)
     t.hostbuf = buf
-    _pin(t, buf)
+    # On `arr`, which the tensor and all its views keep alive; the finalizer keeps `buf` until it has run
+    weakref.finalize(arr, _free_staging, buf, _pin(t), nbytes)
     return t
 
 
@@ -223,7 +226,10 @@ def _alloc_pinned_slab(nbytes: int) -> torch.Tensor:
     # page-aligned, and unmapped as soon as the last tensor on it is freed. Pageable if ComfyUI refuses the pin.
     buf = mmap.mmap(-1, nbytes) if os.name == "nt" else mmap.mmap(-1, nbytes, flags=mmap.MAP_PRIVATE)
     slab = torch.frombuffer(buf, dtype=torch.uint8)
-    _pin(slab, buf)
+    if _pin(slab):
+        # On `slab` (not `buf`): THPVariable_dealloc clears weakrefs before dropping its storage, so this runs
+        # while still mapped, and the finalizer keeps `buf` alive until then
+        weakref.finalize(slab, _unpin, buf, slab.data_ptr(), nbytes)
     return slab
 
 

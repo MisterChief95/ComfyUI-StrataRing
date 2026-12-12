@@ -805,11 +805,6 @@ class StrataRingModuleList(nn.Module):
             safe_budget = min(budget_bytes, max_safe_spare)
             target_resident = min(self._n_layers, int(safe_budget // self.slab_bytes))
 
-        # VRAM residents come from the disk tier first: disk blocks cost the most to stream
-        disk_tier = [i for i in range(self._n_layers) if i in self._disk_plans]
-        ram_tier = [i for i in range(self._n_layers) if i not in self._disk_plans]
-        target_resident = min(target_resident, self._n_layers)
-
         # Fast path: already allocated with identical resident count
         if self._gpu_ready and len(self._resident_indices) == target_resident:
             for idx, binding in self._resident_bindings.items():
@@ -823,6 +818,9 @@ class StrataRingModuleList(nn.Module):
         if self._gpu_ready:
             self.release_gpu()
 
+        # VRAM residents come from the disk tier first: disk blocks cost the most to stream
+        disk_tier = [i for i in range(self._n_layers) if i in self._disk_plans]
+        ram_tier = [i for i in range(self._n_layers) if i not in self._disk_plans]
         n_disk_res = min(target_resident, len(disk_tier))
         self._resident_indices = {disk_tier[j] for j in _compute_interleaved_resident_indices(len(disk_tier), n_disk_res)}
         self._resident_indices |= {ram_tier[j] for j in _compute_interleaved_resident_indices(len(ram_tier), target_resident - n_disk_res)}
@@ -853,10 +851,9 @@ class StrataRingModuleList(nn.Module):
         self._slot_patched = [False] * max(n_slots, 1)
         self._start_slot = 0
         self._initialized_events = False
-        self._resident_patched_fingerprint = None
-        self._gpu_ready = True
         self._disk_order = [i for i in self._stream_order if i in self._disk_plans]
-        self._sync_resident_patches()
+        self._sync_resident_patches()  # before _gpu_ready, so a failed load is redone rather than reused
+        self._gpu_ready = True
         self._start_reader(0)
 
         return len(self._resident_indices)

@@ -439,6 +439,15 @@ class StrataRingOffload:
                 extra_other_rings_gb = sum(
                     2 * other.slab_bytes for a2, other in rings.items() if a2 != attr and not other._gpu_ready
                 ) / (1024 ** 3)
+                # Patches first, so ensure_gpu_ready loads each resident block once with them applied
+                if ring._active_patch_fingerprint != fingerprint:
+                    max_lora_mb = 512.0
+                    compiled = (
+                        _compile_layer_patch_fns(attr, ring, saved_patches, dev, max_gpu_lora_mb=max_lora_mb)
+                        if saved_patches
+                        else {}
+                    )
+                    ring.set_layer_patches(fingerprint, compiled)
                 ring.ensure_gpu_ready(
                     device=dev,
                     cache_vram_gb=per_ring_cache,
@@ -447,14 +456,6 @@ class StrataRingOffload:
                     # Counts VRAM that DynamicVRAM can evict from idle models, but not this model's own weights
                     free_vram_bytes=max(0, patcher.get_free_memory(dev) - (patcher.loaded_size() - patcher.model.model_loaded_weight_memory)),
                 )
-                if ring._active_patch_fingerprint != fingerprint or ring._resident_patched_fingerprint != fingerprint:
-                    max_lora_mb = 512.0
-                    compiled = (
-                        _compile_layer_patch_fns(attr, ring, saved_patches, dev, max_gpu_lora_mb=max_lora_mb)
-                        if saved_patches
-                        else {}
-                    )
-                    ring.set_layer_patches(fingerprint, compiled)
 
         def _on_load(patcher: Any, device_to: Any, *args: Any, **kwargs: Any) -> None:
             dev = device_to if isinstance(device_to, torch.device) and device_to.type == "cuda" else load_device
@@ -485,8 +486,8 @@ class StrataRingOffload:
             t_start[0] = 0.0
             for ring in rings.values():
                 if free_vram_after_sampling:
-                    ring.set_layer_patches(None, {})
                     ring.release_gpu()
+                    ring.set_layer_patches(None, {})
                 else:
                     # Keep the VRAM slabs, but leave the blocks on their unpatched host weights for anything else
                     ring._bind_host()
@@ -495,9 +496,9 @@ class StrataRingOffload:
             for ring in rings.values():
                 if not _owns(ring, patcher):
                     continue
-                ring.set_layer_patches(None, {})
                 # A full unload also returns pinned RAM; switching clones keeps it warm
                 ring.release_host_buffers() if unpatch_all else ring.release_disk_buffers()
+                ring.set_layer_patches(None, {})
                 del _RING_OWNERS[ring]
 
         # Replace any prior StrataRing callbacks cleanly on this clone

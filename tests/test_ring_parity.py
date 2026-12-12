@@ -658,11 +658,11 @@ def test_disk_tier_parity() -> None:
             ring = StrataRingModuleList(blocks, device=device, enable_timing=False, max_pinned_blocks=max_pinned)
             assert len(ring._disk_plans) == n_layers - max_pinned
             assert f"{n_layers - 1}.fc1.weight" in ring.state_dict()
-            for num_res in (0, 2):
+            for num_res in (0, 2, n_layers - 1):  # n_layers - 1 spills residents into the RAM tier when pinned
                 cache_gb = (num_res * ring.slab_bytes + 4096) / (1024 ** 3) if num_res else 0.0
                 # Residents come from the disk tier first, so they are not capped by the pinned count
                 assert ring.ensure_gpu_ready(device=device, cache_vram_gb=cache_gb) == num_res
-                assert all(i in ring._disk_plans for i in ring._resident_indices) or not ring._disk_plans
+                assert sum(i in ring._disk_plans for i in ring._resident_indices) == min(num_res, len(ring._disk_plans))
                 for _ in range(2):  # second pass reuses the reader's cross-generation lookahead
                     with torch.inference_mode():
                         h = x

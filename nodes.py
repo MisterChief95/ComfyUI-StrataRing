@@ -394,8 +394,6 @@ class StrataRingOffload:
             _RING_OWNERS[ring] = weakref.ref(m)
         rings = _discover_or_attach_rings(dm, device=load_device, max_pinned_ram_gb=max_pinned_ram_gb if m.fast_disk else None)
         ring_attrs = tuple(rings.keys())
-        for ring in rings.values():  # a freshly packed ring too, so its host buffers are released on detach
-            _RING_OWNERS[ring] = weakref.ref(m)
         # Swap the block lists for this patcher only; ComfyUI restores the originals for other clones
         for attr, ring in rings.items():
             m.add_object_patch(f"diffusion_model.{attr}", ring)
@@ -463,6 +461,11 @@ class StrataRingOffload:
                     free_vram_bytes=max(0, patcher.get_free_memory(dev) - (patcher.loaded_size() - patcher.model.model_loaded_weight_memory)),
                 )
 
+        def _on_load(patcher: Any, *args: Any, **kwargs: Any) -> None:
+            # Ownership only: load_models_gpu detaches the previous load first, and sizing waits for pre_run
+            for ring in rings.values():
+                _RING_OWNERS[ring] = weakref.ref(patcher)
+
         def _on_pre_run(patcher: Any) -> None:
             _prepare_rings(patcher)
             for ring in rings.values():
@@ -505,12 +508,14 @@ class StrataRingOffload:
 
         # Replace any prior StrataRing callbacks cleanly on this clone
         for cb_type in (
+            CallbacksMP.ON_LOAD,
             CallbacksMP.ON_PRE_RUN,
             CallbacksMP.ON_CLEANUP,
             CallbacksMP.ON_DETACH,
         ):
             m.remove_callbacks_with_key(cb_type, "strata_ring")
 
+        m.add_callback_with_key(CallbacksMP.ON_LOAD, "strata_ring", _on_load)
         m.add_callback_with_key(CallbacksMP.ON_PRE_RUN, "strata_ring", _on_pre_run)
         m.add_callback_with_key(CallbacksMP.ON_CLEANUP, "strata_ring", _on_cleanup)
         m.add_callback_with_key(CallbacksMP.ON_DETACH, "strata_ring", _on_detach)

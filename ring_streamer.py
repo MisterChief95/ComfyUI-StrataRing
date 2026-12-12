@@ -557,10 +557,6 @@ class StrataRingModuleList(nn.Module):
             self._host_slabs.append(slab)
             p_map.clear()
             b_map.clear()
-            if self.slab_bytes >= 64 * 1024 * 1024 or (i & 3) == 3:
-                gc.collect()
-                if _libc_trim is not None:
-                    _libc_trim(0)
         # Disk tier: two staging buffers filled by a reader thread. The finalizer stops it through
         # `_reader_ctl` without a strong reference to `self`.
         self._disk_file: Any = None  # ComfyUI TensorFileSlice of the checkpoint that disk-tier blocks read from

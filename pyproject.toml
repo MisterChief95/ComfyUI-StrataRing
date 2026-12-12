@@ -12,10 +12,10 @@ classifiers = [
 ]
 
 [project.urls]
-Repository = "https://github.com/alexeyvolkoff/ComfyUI-StrataRing"
-"Bug Tracker" = "https://github.com/alexeyvolkoff/ComfyUI-StrataRing/issues"
+Repository = "https://github.com/MisterChief95/ComfyUI-StrataRing"
+"Bug Tracker" = "https://github.com/MisterChief95/ComfyUI-StrataRing/issues"
 
 [tool.comfy]
 PublisherId = "shinylark98"
 DisplayName = "StrataRing"
-Icon = "https://raw.githubusercontent.com/alexeyvolkoff/ComfyUI-StrataRing/main/assets/icon.png"
+Icon = "https://raw.githubusercontent.com/MisterChief95/ComfyUI-StrataRing/main/assets/icon.png"

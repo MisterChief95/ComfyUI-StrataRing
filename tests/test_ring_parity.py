@@ -830,6 +830,181 @@ def test_comfy_pin_budget() -> None:
     print("PASS: test_comfy_pin_budget (refused pins, pinned-RAM cap, release_host_buffers, exact 0.0 diff)")
 
 
+def test_plain_fp8_lora_matches_comfy_patch_weight() -> None:
+    """Plain float8 weights get LoRA math in ComfyUI's LoRA compute dtype plus its per-key seeded
+    stochastic rounding, i.e. the same result `ModelPatcher.patch_weight_to_device` produces."""
+    from types import SimpleNamespace
+
+    import comfy.float
+    import comfy.lora
+    import comfy.model_management
+    import comfy.utils
+    from comfy.weight_adapter.lora import LoRAAdapter
+
+    nodes_mod = import_module(f"{REPO_ROOT.name}.nodes")
+    torch.manual_seed(2024)
+    device = torch.device("cuda")
+    key = "diffusion_model.blocks.0.fc1.weight"
+    compute_dtype = comfy.model_management.lora_compute_dtype(device)
+
+    for fp8 in (torch.float8_e4m3fn, torch.float8_e5m2):
+        w_base = (torch.randn(512, 256, device=device) * 0.05).to(fp8)
+        up = torch.randn(512, 16, dtype=torch.bfloat16) * 0.05
+        down = torch.randn(16, 256, dtype=torch.bfloat16) * 0.05
+        patch_item = (0.8, LoRAAdapter(set(), (up, down, 16.0, None, None, None)), 1.0, None, None)
+
+        ring = SimpleNamespace(_entry_by_name={"fc1.weight": SimpleNamespace(quant=None, dtype=fp8)})
+        compiled = nodes_mod._compile_layer_patch_fns("blocks", ring, {key: [patch_item]}, device)
+        [(param_name, fn)] = compiled[0]
+        assert param_name == "fc1.weight"
+
+        w = w_base.clone()
+        fn(w)
+        ref = comfy.lora.calculate_weight([patch_item], w_base.to(compute_dtype), key)
+        ref = comfy.float.stochastic_rounding(ref, fp8, seed=comfy.utils.string_to_seed(key))
+        assert w.dtype == fp8
+        changed = (w.float() != w_base.float()).float().mean().item()
+        assert changed > 0.3, f"LoRA barely touched the fp8 weight ({fp8}): {changed:.3f} of elements changed"
+        # The LoRA delta is computed in the compute dtype rather than float32, so a few elements may land on
+        # the neighbouring fp8 value under the same random draw
+        mismatch = (w.float() != ref.float()).float().mean().item()
+        assert mismatch < 0.01, f"fp8 LoRA result diverges from ComfyUI ({fp8}): {mismatch:.4f} mismatched"
+    print("PASS: test_plain_fp8_lora_matches_comfy_patch_weight (e4m3fn + e5m2)")
+
+
+def test_sparse_attention_block_patch_both_orderings() -> None:
+    """ComfyUI's Model Sparse Attention block patch (`make_h3_block_patch`) captures a block and reads
+    `block.attn` from inside `original_block`. That must hit live GPU weights whether the patch was made
+    from the original blocks (node before StrataRing) or from the ring's proxies (after)."""
+
+    class _Attn(nn.Module):
+        def __init__(self, dim: int):
+            super().__init__()
+            self.qkv = nn.Linear(dim, dim, bias=False)
+            self.gate = nn.Linear(dim, dim, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.qkv(x)
+
+    class _Block(nn.Module):
+        def __init__(self, dim: int):
+            super().__init__()
+            self.attn = _Attn(dim)
+            self.mlp = nn.Linear(dim, dim, bias=False)
+
+        def forward(self, x: torch.Tensor, attention=None) -> torch.Tensor:
+            return x + self.mlp((attention or self.attn)(x))
+
+    def make_patch(block):  # mirrors comfy_extras/nodes_sparse_attention.py:make_h3_block_patch
+        def attention(h):
+            return block.attn.qkv(h) + 0.25 * block.attn.gate(h)
+
+        def block_patch(x, original_block):
+            assert block.attn.qkv.out_features == x.shape[-1]
+            return original_block(x, attention=attention)
+
+        return block_patch
+
+    def run(blocks, patches):  # the model's block loop: patch(args, original_block=the block it iterates)
+        h = x
+        for _ in range(2):
+            for blk, p in zip(blocks, patches):
+                h = p(h, blk)
+        return h
+
+    torch.manual_seed(314)
+    dim = 1024
+    x = torch.randn(4, dim, device="cuda", dtype=torch.bfloat16)
+    ref_blocks = nn.ModuleList([_Block(dim).to(torch.bfloat16) for _ in range(7)])
+    ref_gpu = copy.deepcopy(ref_blocks).cuda()
+    with torch.inference_mode():
+        y_ref = run(ref_gpu, [make_patch(b) for b in ref_gpu])
+
+    for before in (True, False):
+        blocks = copy.deepcopy(ref_blocks)
+        patches = [make_patch(b) for b in blocks] if before else None
+        ring = StrataRingModuleList(blocks, device="cuda", enable_timing=False)
+        patches = patches or [make_patch(b) for b in ring]
+        for cache_gb in (0.0, (2 * ring.slab_bytes + 4096) / (1024 ** 3)):
+            ring.ensure_gpu_ready(cache_vram_gb=cache_gb)
+            with torch.inference_mode():
+                diff = (run(ring, patches) - y_ref).abs().max().item()
+            assert diff == 0.0, f"Sparse attention patch mismatch (before={before}, cache={cache_gb}): {diff}"
+        ring.release_all()
+    print("PASS: test_sparse_attention_block_patch_both_orderings (patch before & after StrataRing, exact 0.0 diff)")
+
+
+def test_mid_step_interrupt_and_recovery() -> None:
+    """ComfyUI's Cancel stops a step within a block, and the next run is bit-exact, disk tier included."""
+    import os
+
+    mm = ring_mod.mm
+    torch.manual_seed(271)
+    dim = 1024
+    x = torch.randn(2, 16, dim, device="cuda", dtype=torch.bfloat16)
+    ref_blocks = nn.ModuleList([_ToyBlock(dim).to(torch.bfloat16) for _ in range(7)])
+    with torch.inference_mode():
+        y_ref = _run_reference(copy.deepcopy(ref_blocks).cuda(), x, steps=2)
+
+    check = mm.throw_exception_if_processing_interrupted
+    blocks, f, path = _make_file_backed_blocks(ref_blocks)
+    try:
+        for max_pinned in (None, 3):
+            ring = StrataRingModuleList(copy.deepcopy(blocks), device="cuda", enable_timing=False, max_pinned_blocks=max_pinned)
+            ring.ensure_gpu_ready(cache_vram_gb=0.0)
+            mm.interrupt_current_processing(True)
+            calls = [0]
+
+            def late_check():  # let three checks pass, then deliver the pending Cancel
+                calls[0] += 1
+                if calls[0] > 3:
+                    check()
+
+            mm.throw_exception_if_processing_interrupted = late_check
+            try:
+                with torch.inference_mode():
+                    _run_reference(ring, x, steps=1)
+                raise AssertionError("Cancel was not raised")
+            except mm.InterruptProcessingException:
+                pass
+            finally:
+                mm.throw_exception_if_processing_interrupted = check
+            with torch.inference_mode():
+                diff = (_run_reference(ring, x, steps=2) - y_ref).abs().max().item()
+            assert diff == 0.0, f"Post-interrupt mismatch (max_pinned={max_pinned}): {diff}"
+            ring.release_all()
+    finally:
+        mm.throw_exception_if_processing_interrupted = check
+        mm.interrupt_current_processing(False)
+        f.close()
+        os.remove(path)
+    print("PASS: test_mid_step_interrupt_and_recovery (pinned & disk tiers, mid-step Cancel, exact 0.0 diff)")
+
+
+def test_ring_freed_without_gc() -> None:
+    """Dropping a ring frees it by refcount alone (no cycles) and returns every pin to ComfyUI."""
+    import gc
+    import weakref
+
+    mm = ring_mod.mm
+    gc.collect()
+    base = mm.TOTAL_PINNED_MEMORY
+    gc.disable()
+    try:
+        for dim in (1024, 1280, 1536):
+            ring = StrataRingModuleList(
+                nn.ModuleList([_ToyBlock(dim).to(torch.bfloat16) for _ in range(4)]), device="cuda", enable_timing=False
+            )
+            ring.ensure_gpu_ready(cache_vram_gb=0.0)
+            ref = weakref.ref(ring)
+            del ring
+            assert ref() is None, f"A reference cycle kept the ring alive (dim={dim})"
+            assert mm.TOTAL_PINNED_MEMORY == base, f"Pinned RAM not returned (dim={dim})"
+    finally:
+        gc.enable()
+    print("PASS: test_ring_freed_without_gc (3 model switches, 0 cycles, all pins returned)")
+
+
 def test_hardening() -> None:
     """Verify __getattr__ bounds/ASCII, negative max_pinned_blocks clamp, mixed model_dtype rejection,
     and zero-byte side buffer guard."""
@@ -885,5 +1060,9 @@ if __name__ == "__main__":
     test_disk_reader_error_recovery()
     test_rebind_and_release_disk_buffers()
     test_comfy_pin_budget()
+    test_plain_fp8_lora_matches_comfy_patch_weight()
+    test_sparse_attention_block_patch_both_orderings()
+    test_mid_step_interrupt_and_recovery()
+    test_ring_freed_without_gc()
     test_hardening()
     print(f"ALL UNIT TESTS PASSED in {time.perf_counter() - t0:.2f}s")

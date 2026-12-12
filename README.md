@@ -72,6 +72,16 @@ Nothing magical here — **StrataRing** applies classic GPU systems engineering 
 
 ## Installation
 
+### Option 1: Comfy Registry / ComfyUI-Manager (Recommended)
+
+```bash
+comfy node install strataring
+```
+
+Or search for **StrataRing** in ComfyUI-Manager ([Comfy Registry page](https://registry.comfy.org/publishers/shinylark98/nodes/strataring)).
+
+### Option 2: Manual `git clone`
+
 ```bash
 cd ComfyUI/custom_nodes
 git clone https://github.com/alexeyvolkoff/ComfyUI-StrataRing.git
@@ -97,7 +107,7 @@ StrataRing swaps the block list through a ModelPatcher object patch, so only the
 |---|---|---|
 | `vram_cache_mode` | `auto_hybrid` | `auto_hybrid` pins interleaved blocks in spare VRAM above headroom; `pure_ring_min_vram` strictly uses 2 GPU slabs (lowest VRAM, ideal for 6–8 GB cards); `manual_gb` pins up to `manual_cache_gb`. |
 | `manual_cache_gb` | `0.0` | Extra VRAM budget (GB) for interleaved resident blocks when `vram_cache_mode = manual_gb`. |
-| `vram_headroom_gb` | `2.5` | VRAM kept free for activations, attention, and VAE in `auto_hybrid` mode. |
+| `vram_headroom_gb` | `3.5` | VRAM kept free for activations, attention, and VAE in `auto_hybrid` mode. Video models (MiniMax, Wan, LTX, HunyuanVideo, CogVideo, Cosmos) are raised to at least `8.0`; use `pure_ring_min_vram` to go lower. |
 | `free_vram_after_sampling` | `True` | Frees GPU ring slabs immediately after `KSampler` finishes so VAE decode gets maximum VRAM. Pinned host slabs remain warm in CPU RAM (`0.00 s` repack on the next prompt). |
 | `disk_streaming` | `True` | Reads blocks beyond `max_pinned_ram_gb` from the checkpoint file each step through ComfyUI's `comfy-aimdo` reader instead of pinning the whole model in RAM. Needs DynamicVRAM (ComfyUI's default); without it every block is pinned. |
 | `max_pinned_ram_gb` | `0.0` | With `disk_streaming` on, pins up to this many GB of interleaved blocks in RAM and streams the rest. Raise it for short or low-res jobs where a block computes faster than it reads. |
@@ -105,7 +115,7 @@ StrataRing swaps the block list through a ModelPatcher object patch, so only the
 
 ### Supported Model Families
 
-Automatically discovers any homogeneous DiT `ModuleList` using **plain BF16/FP16/FP32 tensors** OR **ComfyUI `QuantizedTensor` containers** (`int8_convrot`, `fp8`, `mxfp8`, `nvfp4`, `w4a8`, `w4a4_convrot`), including models that use ComfyUI's `make_prefetch_queue(list(self.blocks))` pattern:
+Automatically discovers any homogeneous DiT `ModuleList` using **plain BF16/FP16/FP32/FP8 tensors** OR **ComfyUI `QuantizedTensor` containers** (`int8_convrot`, `fp8`, `mxfp8`, `nvfp4`, `w4a8`, `w4a4_convrot`), including models that use ComfyUI's `make_prefetch_queue(list(self.blocks))` pattern:
 - **MiniMax H3 Video + Audio** (`blocks`) — verified live E2E on `40.2 GB` BF16
 - **Krea 2 / Krea 2 Turbo** (`blocks`) — verified live E2E on `26.28 GB` BF16, `13.5 GB` INT8, and `7.67 GB` NVFP4
 - **Z-Image / Lumina 2** (`layers`) — verified live E2E on `12.31 GB` BF16
@@ -113,6 +123,8 @@ Automatically discovers any homogeneous DiT `ModuleList` using **plain BF16/FP16
 - **Flux / Chroma / HunyuanVideo** (`double_blocks` + `single_blocks`)
 - **Wan 2.1 / Wan 2.2 / Anima / Cosmos / CogVideoX** (`blocks`)
 - **Qwen-Image** (`transformer_blocks`)
+
+*(Note: On plain `float8_e4m3fn` / `float8_e5m2` checkpoints, LoRAs are computed in ComfyUI's LoRA compute dtype on a temporary copy of each patched weight and written back with ComfyUI's seeded stochastic rounding, so they cost one transient weight-sized buffer per layer instead of zero.)*
 
 *(Note: Blocks are freed incrementally during slab packing to keep peak host RAM close to ~1× model size. External GGUF/bitsandbytes custom wrappers outside ComfyUI's `QuantizedTensor` are skipped.)*
 

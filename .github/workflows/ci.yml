@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install ruff, CPU-only torch and ComfyUI
+        run: |
+          pip install ruff
+          pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cpu
+          git clone --depth 1 https://github.com/Comfy-Org/ComfyUI ../ComfyUI
+          pip install -r ../ComfyUI/requirements.txt
+
+      - name: Lint
+        run: ruff check --select F,E9 .
+
+      # The parity tests need a CUDA GPU, which hosted runners don't have.
+      # This only checks that ComfyUI (in --cpu mode) can import the package and build the node inputs.
+      - name: Import smoke test
+        working-directory: ..
+        run: |
+          python -c "
+          import sys
+          sys.path.insert(0, 'ComfyUI')
+          import comfy.options
+          comfy.options.enable_args_parsing()
+          sys.argv = ['ci', '--cpu']
+          import importlib
+          pkg = importlib.import_module('ComfyUI-StrataRing')
+          for name, cls in pkg.NODE_CLASS_MAPPINGS.items():
+              cls.INPUT_TYPES()
+              print('ok', name)
+          "

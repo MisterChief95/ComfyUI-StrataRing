@@ -1,0 +1,21 @@
+[project]
+name = "strataring"
+description = "Run full-precision BF16 DiT models on 8-12 GB GPUs with a pinned 2-slot ring buffer, lookahead PCIe prefetch and in-place LoRA patching."
+version = "0.1.2"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = []
+classifiers = [
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
+    "Environment :: GPU :: NVIDIA CUDA",
+]
+
+[project.urls]
+Repository = "https://github.com/alexeyvolkoff/ComfyUI-StrataRing"
+"Bug Tracker" = "https://github.com/alexeyvolkoff/ComfyUI-StrataRing/issues"
+
+[tool.comfy]
+PublisherId = "shinylark98"
+DisplayName = "StrataRing"
+Icon = "https://raw.githubusercontent.com/alexeyvolkoff/ComfyUI-StrataRing/main/assets/icon.png"

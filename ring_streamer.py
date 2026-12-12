@@ -1146,6 +1146,7 @@ class StrataRingModuleList(nn.Module):
 
     def _exec_block(self, idx: int, args: tuple, kwargs: dict) -> Any:
         """Schedule async lookahead DMA and execute block `idx` on GPU."""
+        mm.throw_exception_if_processing_interrupted()
         if not self._gpu_ready:
             self.ensure_gpu_ready()
 
@@ -1180,6 +1181,11 @@ class StrataRingModuleList(nn.Module):
         # General 2-slot ping-pong ring (supports BOTH even and odd M!)
         cur = (self._start_slot + k) & 1
         nxt = (cur + 1) & 1
+
+        # Keep the host at most one block ahead of the GPU (block k-1 is still computing, so no stall),
+        # so ComfyUI's Cancel lands within about a block instead of after the queued step
+        self._comp_done[cur].synchronize()
+        mm.throw_exception_if_processing_interrupted()
 
         if self._slot_loaded_idx[cur] != idx:
             self._enqueue_prefetch(cur, idx)

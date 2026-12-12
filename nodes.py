@@ -31,6 +31,8 @@ _CANDIDATE_BLOCK_ATTRS: tuple[str, ...] = (
     "transformer_blocks",
     "joint_blocks",
 )
+# auto_hybrid keeps at least 8 GB VRAM headroom for these video DiTs
+_VIDEO_MODEL_HINTS = ("minimax", "wan", "ltx", "hunyuanvideo", "cogvideo", "cosmos")
 
 # Weak cache keyed by diffusion_model -> {attr_name: StrataRingModuleList}
 # Automatically releases pinned host slabs if ComfyUI unloads/GCs the model.
@@ -98,23 +100,21 @@ def _discover_or_attach_rings(
                     f"{ring._other_shard_over_budget} in another checkpoint shard (disk streaming supports single-file checkpoints)"
                 )
             reason_str = "; ".join(reasons) or "their weights could not be streamed from disk"
-            print(
+            logger.info(
                 f"[StrataRing] {len(ring) - ring.max_pinned_blocks - n_disk} blocks over max_pinned_ram_gb were pinned anyway: "
                 f"{reason_str}",
-                flush=True,
             )
         q_tag = " [quantized]" if ring.has_quantized_weights else ""
         disk_tag = f", {n_disk} streamed from disk" if n_disk else ""
         dma_tag = "PINNED_DMA" if ring.is_pinned_dma else "UNPINNED"
         align_tag = ", 4KB-aligned" if ring.is_page_aligned else ""
         time_tag = f", packed in {ring.pack_s:.2f}s" if verb == "Packed" else ""
-        print(
+        logger.info(
             f"[StrataRing] {verb} {type(dm).__name__}.{attr}{q_tag}: "
             f"{len(ring)} x {ring.slab_bytes / (1024 ** 2):.1f} MB = {ring.total_gb:.2f} GB "
             f"({(len(ring) - n_disk) * ring.slab_bytes / 1e9:.2f} GB pinned RAM{disk_tag}) "
             f"[{dma_tag}{align_tag}] "
             f"(2-slot ring = {2 * ring.slab_bytes / (1024 ** 2):.1f} MB VRAM{time_tag})",
-            flush=True,
         )
 
     if not rings:
@@ -188,17 +188,18 @@ def _compile_layer_patch_fns(
     Small LoRAs (<= `max_gpu_lora_mb`) are pre-staged on GPU. Larger ones (e.g. 1.8 GB video Turbo LoRAs)
     stay in CPU RAM and are copied per layer, for 0 MB resident LoRA VRAM.
     """
+    import comfy.float
     import comfy.lora
+    import comfy.model_management
     import comfy.utils
 
     prefix = f"diffusion_model.{attr}."
     patch_bytes = _estimate_patch_bytes(raw_patches, prefix)
     stream_from_cpu = patch_bytes > int(max_gpu_lora_mb * 1024 * 1024)
     if stream_from_cpu:
-        print(
+        logger.info(
             f"[StrataRing] Streaming large LoRA per-layer from CPU RAM "
             f"({patch_bytes / (1024 ** 2):.0f} MB > {max_gpu_lora_mb:.0f} MB threshold -> 0 MB resident LoRA VRAM)",
-            flush=True,
         )
 
     compiled: dict[int, list[tuple[str, Callable[[torch.Tensor], None]]]] = {}
@@ -243,6 +244,18 @@ def _compile_layer_patch_fns(
                 return _apply_requant
 
             fn = _make_requant(fn, seed)
+        elif entry.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+            # Like ComfyUI's patch_weight_to_device: LoRA math in its LoRA compute dtype, then per-key seeded
+            # stochastic rounding back to fp8 (one transient compute-dtype copy of the weight)
+            def _make_fp8(patch: Callable[[torch.Tensor], None], seed: int, dtype: torch.dtype) -> Callable[[torch.Tensor], None]:
+                def _apply_fp8(weight_view: torch.Tensor) -> None:
+                    w = weight_view.to(dtype)
+                    patch(w)
+                    weight_view.copy_(comfy.float.stochastic_rounding(w, weight_view.dtype, seed=seed))
+
+                return _apply_fp8
+
+            fn = _make_fp8(fn, comfy.utils.string_to_seed(key), comfy.model_management.lora_compute_dtype(device))
         compiled.setdefault(layer_idx, []).append((param_name, fn))
 
     return compiled
@@ -268,10 +281,9 @@ def _add_refiner_offload_patch(m: Any) -> None:
             freed = patcher.partially_unload(patcher.offload_device, refiner_bytes)
             if freed > 0:
                 mm.soft_empty_cache()
-                print(
+                logger.info(
                     f"[StrataRing] Released auxiliary pre-loop weights ({freed / (1024 ** 2):.0f} MB VRAM) "
                     f"after preprocess_text_embeds",
-                    flush=True,
                 )
         return out
 
@@ -331,7 +343,11 @@ class StrataRingOffload:
                         "min": 1.0,
                         "max": 16.0,
                         "step": 0.5,
-                        "tooltip": "VRAM headroom (GB) reserved for activations, attention, and VAE in auto_hybrid mode.",
+                        "tooltip": (
+                            "VRAM headroom (GB) reserved for activations, attention, and VAE in auto_hybrid mode. "
+                            "Video models (MiniMax, Wan, LTX, HunyuanVideo, CogVideo, Cosmos) use at least 8.0 GB; "
+                            "pick pure_ring_min_vram for less."
+                        ),
                     },
                 ),
                 "free_vram_after_sampling": (
@@ -444,12 +460,15 @@ class StrataRingOffload:
 
             # Split VRAM budget across rings if a dual-stream model has >1 ModuleList
             n_rings = len(rings)
+            headroom_gb = float(vram_headroom_gb)
             if vram_cache_mode == "pure_ring_min_vram":
                 per_ring_cache = 0.0
             elif vram_cache_mode == "manual_gb":
                 per_ring_cache = max(0.0, float(manual_cache_gb)) / n_rings
             else:
                 per_ring_cache = -1.0  # auto_hybrid
+                if any(h in type(dm).__name__.lower() for h in _VIDEO_MODEL_HINTS):
+                    headroom_gb = max(headroom_gb, 8.0)  # video activations
 
             for attr, ring in rings.items():
                 _RING_OWNERS[ring] = weakref.ref(patcher)
@@ -460,7 +479,7 @@ class StrataRingOffload:
                 ring.ensure_gpu_ready(
                     device=dev,
                     cache_vram_gb=per_ring_cache,
-                    vram_headroom_gb=float(vram_headroom_gb) + extra_other_rings_gb,
+                    vram_headroom_gb=headroom_gb + extra_other_rings_gb,
                     enable_timing=bool(log_stats),
                     # Counts VRAM that DynamicVRAM can evict from idle models, but not this model's own weights
                     free_vram_bytes=max(0, patcher.get_free_memory(dev) - (patcher.loaded_size() - patcher.model.model_loaded_weight_memory)),
@@ -492,14 +511,13 @@ class StrataRingOffload:
                 for attr, ring in rings.items():
                     if ring._step_count > 0:
                         st = ring.get_stats(wall_s)
-                        print(
+                        logger.info(
                             f"[StrataRing] {type(dm).__name__}.{attr}: "
                             f"{st['steps_executed']} steps in {wall_s:.2f}s | "
                             f"resident={st['resident_blocks']}/{st['num_layers']} | "
                             f"ring_VRAM={st.get('ring_vram_mb', 0):.0f} MB | "
                             f"DMA={st.get('avg_dma_ms', 0):.1f}ms vs compute={st.get('avg_compute_ms', 0):.1f}ms | "
                             f"hidden={st.get('hidden_dma_pct', 100.0):.1f}%",
-                            flush=True,
                         )
             t_start[0] = 0.0
             for ring in rings.values():

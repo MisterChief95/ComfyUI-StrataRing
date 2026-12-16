@@ -1,7 +1,7 @@
 """Zero-stall 2-slot contiguous pinned ring-buffer streamer for PyTorch DiT models.
 
-Pure PyTorch + CUDA module with zero framework lock-in (ComfyUI integration lives
-in `nodes.py`). Designed to stream full-precision (BF16/FP16) DiT weights whose
+PyTorch + CUDA module; host RAM is pinned through ComfyUI's pin budget and the disk
+tier reads through comfy-aimdo (node integration lives in `nodes.py`). Designed to stream full-precision (BF16/FP16) DiT weights whose
 footprint exceeds GPU VRAM (e.g. 12–30 GB models on 8–12 GB GPUs) with near-100%
 PCIe DMA hiding and bit-exact parity.
 
@@ -25,51 +25,25 @@ Key architectural properties:
 """
 from __future__ import annotations
 
+import ctypes
 import dataclasses
 import gc
-import logging
+import mmap
+import os
+import queue
+import threading
 import time
 import weakref
 from dataclasses import dataclass
 from typing import Any, Callable, Iterator, Optional
 
+import comfy.model_management as mm
+import comfy_aimdo.host_buffer
 import torch
 import torch.nn as nn
 
-logger = logging.getLogger("ComfyUI-StrataRing")
-
-_LIBC_MALLOC_TRIM: Optional[Callable[[int], int]] = None
-try:
-    import ctypes as _ctypes
-
-    _libc = _ctypes.CDLL("libc.so.6")
-    if hasattr(_libc, "malloc_trim"):
-        _LIBC_MALLOC_TRIM = _libc.malloc_trim
-except Exception:
-    pass
-
-
-def release_pinned_host_cache(run_gc: bool = True) -> None:
-    """Return freed `pin_memory=True` slabs from PyTorch's CachingHostAllocator back to the OS.
-
-    PyTorch caches `cudaHostAlloc` buffers by size bucket and never releases them on
-    `del tensor` or `torch.cuda.empty_cache()`. Flushing `_host_emptyCache()` prevents
-    40-128+ GB of unswappable pinned RAM from accumulating when switching models or
-    clearing ComfyUI's model cache.
-    """
-    if run_gc:
-        gc.collect()
-    if torch.cuda.is_available():
-        try:
-            if hasattr(torch._C, "_host_emptyCache"):
-                torch._C._host_emptyCache()
-        except Exception:
-            pass
-    if _LIBC_MALLOC_TRIM is not None:
-        try:
-            _LIBC_MALLOC_TRIM(0)
-        except Exception:
-            pass
+# Tensors at least this large are read from disk for disk-tier blocks; smaller ones stay in pinned RAM.
+_DISK_MIN_PART_BYTES = 1 << 20
 
 
 @dataclass(frozen=True)
@@ -135,14 +109,122 @@ def _materialize_entry_view(slab: torch.Tensor, e: _SlabEntry) -> torch.Tensor:
     return q.qt_cls(qdata, q.layout_cls, q.params_cls(**p_kwargs))
 
 
-def _pack_entry_into_slab(slab: torch.Tensor, raw: torch.Tensor, e: _SlabEntry) -> None:
+def _slab_parts(raw: torch.Tensor, e: _SlabEntry) -> list[tuple[int, int, torch.Tensor]]:
+    """`(slab_offset, nbytes, source)` for every plain tensor that entry `e` packs into a slab."""
     if e.quant is None:
-        slab[e.offset : e.offset + e.nbytes].view(e.dtype).view(e.shape).copy_(raw.detach().cpu())
-        return
-    slab[e.offset : e.offset + e.nbytes].view(e.dtype).view(e.shape).copy_(raw._qdata.detach().cpu())
-    for tf in e.quant.tensor_fields:
-        src_t = getattr(raw._params, tf.field_name)
-        slab[tf.offset : tf.offset + tf.nbytes].view(tf.dtype).view(tf.shape).copy_(src_t.detach().cpu())
+        # Cast to the model dtype like ComfyUI's weight cast does (e.g. an fp16 bias stored in a bf16 model)
+        return [(e.offset, e.nbytes, raw.to(e.dtype))]
+    return [(e.offset, e.nbytes, raw._qdata)] + [
+        (tf.offset, tf.nbytes, getattr(raw._params, tf.field_name)) for tf in e.quant.tensor_fields
+    ]
+
+
+def _pack_entry_into_slab(slab: torch.Tensor, raw: torch.Tensor, e: _SlabEntry) -> None:
+    for off, nbytes, src in _slab_parts(raw, e):
+        slab[off : off + nbytes].view(src.dtype).view(src.shape).copy_(src.detach().cpu())
+
+
+def _file_slice(t: torch.Tensor) -> Any:
+    """ComfyUI's mmap loader tags each tensor storage with its (file handle, offset, size) in the checkpoint."""
+    fs = getattr(t.untyped_storage(), "_comfy_tensor_file_slice", None)
+    if fs is None or t.storage_offset() != 0 or not t.is_contiguous() or t.numel() * t.element_size() != fs.size:
+        return None
+    return fs
+
+
+@dataclass
+class _DiskPlan:
+    """How to rebuild one block's slab from the checkpoint file: file runs read into a staging
+    buffer, then per-tensor copies (staging -> slab) plus small tensors kept in pinned RAM."""
+
+    runs: list[tuple[int, int, int]]  # (file offset, nbytes, staging offset)
+    parts: list[tuple[int, int, int]]  # (staging offset, slab offset, nbytes)
+    side: Optional[torch.Tensor]  # pinned RAM for parts that are small or not file-backed
+    side_parts: list[tuple[int, int, int]]  # (side offset, slab offset, nbytes)
+
+
+def _build_disk_plan(raws: list[tuple[torch.Tensor, _SlabEntry]]) -> Optional[tuple[_DiskPlan, Any]]:
+    """Plan a disk-tier block; returns `(plan, file slice)` or None if nothing large is file-backed."""
+    file = None
+    disk: list[tuple[int, int, int]] = []  # (file offset, slab offset, nbytes)
+    small: list[tuple[int, int, torch.Tensor]] = []
+    for raw, e in raws:
+        for off, nbytes, src in _slab_parts(raw, e):
+            fs = _file_slice(src) if nbytes >= _DISK_MIN_PART_BYTES else None
+            if fs is not None and (file is None or file.file_ref == fs.file_ref):
+                file = file or fs
+                disk.append((fs.offset, off, nbytes))
+            else:
+                small.append((off, nbytes, src))
+    if not disk:
+        return None
+
+    disk.sort()
+    runs: list[tuple[int, int, int]] = []
+    parts = []
+    for f_off, slab_off, nbytes in disk:
+        if runs and f_off <= runs[-1][0] + runs[-1][1]:  # overlaps or touches the previous run: extend it
+            a0, n0, s0 = runs[-1]
+            runs[-1] = (a0, max(n0, f_off + nbytes - a0), s0)
+        else:
+            runs.append((f_off, nbytes, runs[-1][2] + runs[-1][1] if runs else 0))
+        a0, _, s0 = runs[-1]
+        parts.append((s0 + f_off - a0, slab_off, nbytes))
+
+    side = None
+    side_parts = []
+    side_bytes = sum((n + 255) & ~255 for _, n, _ in small)
+    if side_bytes > 0:
+        side = _alloc_pinned_slab(side_bytes)
+        pos = 0
+        for slab_off, nbytes, src in small:
+            if nbytes == 0:
+                continue
+            side[pos : pos + nbytes].view(src.dtype).view(src.shape).copy_(src.detach().cpu())
+            side_parts.append((pos, slab_off, nbytes))
+            pos += (nbytes + 255) & ~255
+    return _DiskPlan(runs, parts, side, side_parts), file
+
+
+def _unpin(buf: Any, ptr: int, nbytes: int) -> None:
+    mm.unpin_memory(torch.frombuffer((ctypes.c_uint8 * nbytes).from_address(ptr), dtype=torch.uint8))
+
+
+def _pin(t: torch.Tensor) -> bool:
+    """Pin `t` through ComfyUI, so its pinned-RAM cap and pin eviction count it. A refused pin leaves `t` pageable."""
+    return mm.ensure_pin_budget(t.nbytes) and mm.pin_memory(t)
+
+
+def _free_staging(buf: Any, pinned: bool, nbytes: int) -> None:
+    if pinned:
+        _unpin(buf, buf.get_raw_address(), nbytes)
+    buf.truncate(0, do_unregister=False)  # comfy-aimdo frees an extend(register=False) region only on truncate
+
+
+def _alloc_staging(nbytes: int) -> torch.Tensor:
+    """comfy-aimdo host buffer as a uint8 tensor, for `read_file_slice` disk reads (pinned if ComfyUI allows)."""
+    buf = comfy_aimdo.host_buffer.HostBuffer(0, max_grow_size=nbytes, mark_cold=False)  # keep the OS file cache warm on Linux too
+    buf.extend(nbytes, register=False)
+    arr = (ctypes.c_uint8 * nbytes).from_address(buf.get_raw_address())
+    t = torch.frombuffer(arr, dtype=torch.uint8)
+    t.hostbuf = buf
+    # On `arr`, which the tensor and all its views keep alive; the finalizer keeps `buf` until it has run
+    weakref.finalize(arr, _free_staging, buf, _pin(t), nbytes)
+    return t
+
+
+def _alloc_pinned_slab(nbytes: int) -> torch.Tensor:
+    # pin_memory=True goes through torch's caching host allocator, which rounds every block up to a
+    # power of two (a 370 MB slab costs 512 MB) and never returns freed blocks. torch.empty is no better on
+    # Windows, where mimalloc keeps freed slabs committed. Pin an exact-size anonymous mapping instead:
+    # page-aligned, and unmapped as soon as the last tensor on it is freed. Pageable if ComfyUI refuses the pin.
+    buf = mmap.mmap(-1, nbytes) if os.name == "nt" else mmap.mmap(-1, nbytes, flags=mmap.MAP_PRIVATE)
+    slab = torch.frombuffer(buf, dtype=torch.uint8)
+    if _pin(slab):
+        # On `slab` (not `buf`): THPVariable_dealloc clears weakrefs before dropping its storage, so this runs
+        # while still mapped, and the finalizer keeps `buf` alive until then
+        weakref.finalize(slab, _unpin, buf, slab.data_ptr(), nbytes)
+    return slab
 
 
 def _get_parent_and_leaf(module: nn.Module, qualname: str) -> tuple[nn.Module, str]:
@@ -153,31 +235,14 @@ def _get_parent_and_leaf(module: nn.Module, qualname: str) -> tuple[nn.Module, s
     return parent, parts[-1]
 
 
-def _set_nested_tensor(
-    module: nn.Module,
-    qualname: str,
-    new_tensor: torch.Tensor,
-    is_param: bool,
-) -> None:
-    parent, leaf = _get_parent_and_leaf(module, qualname)
-    if is_param:
-        old = getattr(parent, leaf)
-        if isinstance(old, nn.Parameter) and type(old.data) is torch.Tensor and type(new_tensor) is torch.Tensor:
-            if old.requires_grad:
-                old.requires_grad_(False)
-            old.data = new_tensor
-        else:
-            p = nn.Parameter(new_tensor, requires_grad=False)
-            if _is_quantized_tensor(new_tensor):
-                # `nn.Parameter(QuantizedTensor)` calls `aten.detach`, which in `comfy_kitchen`
-                # clones `_params` (scale, block_scale, s_channel, codebook) into standalone
-                # tensors detached from the GPU ring slab! Rebind `_qdata` and `_params`
-                # zero-copy onto the live slab views so every DMA updates scales too.
-                object.__setattr__(p, "_qdata", new_tensor._qdata)
-                object.__setattr__(p, "_params", new_tensor._params)
-            setattr(parent, leaf, p)
-    else:
-        parent._buffers[leaf] = new_tensor
+def _as_binding(t: torch.Tensor, is_param: bool) -> torch.Tensor:
+    if not is_param:
+        return t
+    p = nn.Parameter(t, requires_grad=False)
+    if type(t) is not torch.Tensor:
+        # QuantizedTensor detach (inside nn.Parameter) clones _params; keep the scales aliased to the slab
+        p._params = t._params
+    return p
 
 
 def _compute_interleaved_resident_indices(n_layers: int, num_resident: int) -> set[int]:
@@ -203,11 +268,11 @@ def _compute_interleaved_resident_indices(n_layers: int, num_resident: int) -> s
     return indices
 
 
-def _build_entry(name: str, raw: torch.Tensor, is_param: bool, offset: int) -> Optional[tuple[_SlabEntry, int]]:
+def _build_entry(name: str, raw: torch.Tensor, is_param: bool, offset: int, model_dtype: torch.dtype) -> Optional[tuple[_SlabEntry, int]]:
     if type(raw) is torch.Tensor:
         offset = (offset + 255) & ~255
-        nbytes = raw.numel() * raw.element_size()
-        return _SlabEntry(name, raw.shape, raw.dtype, offset, nbytes, is_param, quant=None), offset + nbytes
+        nbytes = raw.numel() * model_dtype.itemsize
+        return _SlabEntry(name, raw.shape, model_dtype, offset, nbytes, is_param, quant=None), offset + nbytes
 
     if _is_quantized_tensor(raw):
         qdata = raw._qdata
@@ -243,9 +308,9 @@ def _build_entry(name: str, raw: torch.Tensor, is_param: bool, offset: int) -> O
     return None
 
 
-def _matches_entry(raw: torch.Tensor, e: _SlabEntry) -> bool:
+def _matches_entry(raw: torch.Tensor, e: _SlabEntry, model_dtype: torch.dtype) -> bool:
     if e.quant is None:
-        return type(raw) is torch.Tensor and raw.shape == e.shape and raw.dtype == e.dtype
+        return type(raw) is torch.Tensor and raw.shape == e.shape and model_dtype == e.dtype
     if not _is_quantized_tensor(raw):
         return False
     q = e.quant
@@ -283,7 +348,8 @@ def inspect_homogeneous_module_list(
     entries: list[_SlabEntry] = []
     offset = 0
     for name, p in blocks[0].named_parameters():
-        built = _build_entry(name, p.data, True, offset)
+        parent, leaf = _get_parent_and_leaf(blocks[0], name)
+        built = _build_entry(name, p.data, True, offset, (getattr(parent, leaf + "_comfy_model_dtype", None) or p.dtype))
         if built is None:
             return None
         entry, offset = built
@@ -291,7 +357,8 @@ def inspect_homogeneous_module_list(
     for name, b in blocks[0].named_buffers():
         if b is None:
             continue
-        built = _build_entry(name, b, False, offset)
+        parent, leaf = _get_parent_and_leaf(blocks[0], name)
+        built = _build_entry(name, b, False, offset, (getattr(parent, leaf + "_comfy_model_dtype", None) or b.dtype))
         if built is None:
             return None
         entry, offset = built
@@ -319,7 +386,11 @@ def inspect_homogeneous_module_list(
             if src is None:
                 return None
             raw = src.data if e.is_param else src
-            if not _matches_entry(raw, e):
+            target_dtype = None
+            if e.quant is None:
+                parent, leaf = _get_parent_and_leaf(blk, e.name)
+                target_dtype = getattr(parent, leaf + "_comfy_model_dtype", None) or raw.dtype
+            if not _matches_entry(raw, e, target_dtype):
                 return None
 
     return entries, slab_bytes, total_bytes
@@ -338,8 +409,6 @@ class _RingBlockCallable:
     __slots__ = ("_ring_ref", "_idx")
 
     def __init__(self, ring: "StrataRingModuleList", idx: int):
-        # Weak reference breaks the `ring._proxies <-> _RingBlockCallable` cycle so
-        # evicted models release their pinned host slabs immediately when dropped.
         self._ring_ref = weakref.ref(ring)
         self._idx = idx
 
@@ -364,14 +433,43 @@ class _RingBlockCallable:
     def __getattr__(self, name: str) -> Any:
         ring = self._get_ring()
         idx = object.__getattribute__(self, "_idx")
-        # During active block execution (e.g. ComfyUI Model Sparse Attention / VSA calling
-        # `block.attn`), always resolve to the live GPU slot (slot 0, slot 1, or resident)!
-        if ring._active_idx == idx and ring._active_blk is not None:
-            return getattr(ring._active_blk, name)
-        res_blk = ring._resident_blocks.get(idx)
-        if res_blk is not None:
-            return getattr(res_blk, name)
-        return getattr(ring._slot_templates[0], name)
+        return getattr(ring._layers[idx], name)
+
+
+def _stop_reader_thread(reader_ctl: list[Any]) -> None:
+    stop, free, thread = reader_ctl
+    reader_ctl[:] = [None, None, None]
+    if stop is None:
+        return
+    stop.set()
+    for q in free:
+        q.put(None)
+    if thread is not threading.current_thread():
+        thread.join()
+
+
+def _finalize_ring(
+    leaves: list[list[tuple[nn.Module, str]]],
+    entries: list[_SlabEntry],
+    reader_ctl: list[Any],
+) -> None:
+    """Stop any lingering disk-reader thread and drop layer weight views on GC."""
+    _stop_reader_thread(reader_ctl)
+    empty = [_as_binding(torch.empty(0, dtype=e.dtype), e.is_param) for e in entries]
+    for layer_leaves in leaves:
+        for (parent, leaf), e, t in zip(layer_leaves, entries, empty):
+            (parent._parameters if e.is_param else parent._buffers)[leaf] = t
+
+
+# Set on every block submodule that has them while the ring runs, restored at rest. The ring binds weights on the
+# GPU itself, so ComfyUI must cast them as given and apply no load-time weight functions a stock load left behind.
+_RUN_ATTRS: tuple[tuple[str, Any], ...] = (
+    ("comfy_cast_weights", True),
+    ("comfy_force_cast_weights", False),
+    ("weight_function", None),
+    ("bias_function", None),
+)
+_MISSING = object()
 
 
 class StrataRingModuleList(nn.Module):
@@ -388,7 +486,9 @@ class StrataRingModuleList(nn.Module):
         orig_blocks: nn.ModuleList,
         device: str | torch.device = "cuda",
         enable_timing: bool = True,
+        max_pinned_blocks: Optional[int] = None,
     ):
+        """`max_pinned_blocks`: see `set_pinned_budget`. None pins all blocks."""
         super().__init__()
         spec = inspect_homogeneous_module_list(orig_blocks, min_blocks=2, min_total_bytes=0)
         if spec is None:
@@ -408,7 +508,6 @@ class StrataRingModuleList(nn.Module):
         # 1. Pack all N blocks into immutable 256-byte-aligned pinned host slabs,
         #    releasing each original unpinned block IMMEDIATELY after copying so
         #    peak host RAM stays ~1.0x model size instead of spiking to 2.0x!
-        import copy as _copy
         import ctypes as _ctypes
 
         _libc_trim = None
@@ -420,33 +519,34 @@ class StrataRingModuleList(nn.Module):
             pass
 
         t0 = time.perf_counter()
-        pin_host = True
-        self._host_slabs: list[torch.Tensor] = []
-        self._slot_templates: list[nn.Module] = []
+        self._host_slabs: list[Optional[torch.Tensor]] = []
+        # Every block keeps its own module, kept out of `_modules` so ComfyUI never walks or moves it. Its
+        # tensors are bound to host views at rest and to its GPU slot or resident slab while it runs, so
+        # per-layer object patches (e.g. `blocks.N.forward`) and module references taken before packing
+        # stay valid.
+        self._layers: list[nn.Module] = list(orig_blocks)
+        self._leaves: list[list[tuple[nn.Module, str]]] = [
+            [_get_parent_and_leaf(blk, e.name) for e in self._entries] for blk in self._layers
+        ]
+        # ComfyUI per-module attrs overridden while the ring runs (see `_apply_run_attrs`)
+        self._saved_run_attrs: Optional[list[tuple[nn.Module, str, Any]]] = None
+        self._disk_plans: dict[int, _DiskPlan] = {}
+        # File-backed blocks keep their original (mmap-backed) tensors so `set_pinned_budget` can move them
+        # between tiers, and `state_dict()` can serve disk-tier blocks. Other blocks are always pinned.
+        self._src: dict[int, dict[str, torch.Tensor]] = {}
         for i in range(self._n_layers):
             blk = orig_blocks[i]
             p_map = dict(blk.named_parameters())
             b_map = dict(blk.named_buffers())
+            raws = [(p_map[e.name].data if e.is_param else b_map[e.name], e) for e in self._entries]
             slab = None
-            if pin_host:
-                try:
-                    slab = torch.empty(self.slab_bytes, dtype=torch.uint8, pin_memory=True)
-                except RuntimeError as exc:
-                    # Earlier blocks are already packed and their original weights freed, so
-                    # raising here would leave the model gutted. Keep going in pageable RAM:
-                    # slower H2D copies that no longer overlap compute, but correct output.
-                    pin_host = False
-                    logger.warning(
-                        "[StrataRing] Pinned host allocation failed at block %d/%d (%s); "
-                        "packing the remaining blocks into pageable RAM, transfers will not overlap compute",
-                        i, self._n_layers, exc,
-                    )
-            if slab is None:
-                slab = torch.empty(self.slab_bytes, dtype=torch.uint8)
-            for e in self._entries:
-                src = p_map[e.name].data if e.is_param else b_map[e.name]
-                _pack_entry_into_slab(slab, src, e)
-                del src
+            if any(n >= _DISK_MIN_PART_BYTES and _file_slice(src) is not None for raw, e in raws for _, n, src in _slab_parts(raw, e)):
+                self._src[i] = {e.name: raw for raw, e in raws}
+            else:
+                slab = _alloc_pinned_slab(self.slab_bytes)
+            for raw, e in raws:
+                if slab is not None:
+                    _pack_entry_into_slab(slab, raw, e)
                 # Free original CPU weight immediately to keep host RAM strictly ~1x
                 parent, leaf = _get_parent_and_leaf(blk, e.name)
                 empty = torch.empty(0, dtype=e.dtype)
@@ -455,65 +555,36 @@ class StrataRingModuleList(nn.Module):
                 else:
                     parent._buffers[leaf] = empty
             self._host_slabs.append(slab)
-            if i < 2:
-                self._slot_templates.append(blk)
-            else:
-                orig_blocks[i] = nn.Identity()
             p_map.clear()
             b_map.clear()
-            if self.slab_bytes >= 64 * 1024 * 1024 or (i & 3) == 3:
-                gc.collect()
-                if _libc_trim is not None:
-                    _libc_trim(0)
+        # Disk tier: two staging buffers filled by a reader thread. The finalizer stops it through
+        # `_reader_ctl` without a strong reference to `self`.
+        self._disk_file: Any = None  # ComfyUI TensorFileSlice of the checkpoint that disk-tier blocks read from
+        self._staging: list[torch.Tensor] = []
+        self._disk_order: list[int] = []
+        self._reader: Optional[threading.Thread] = None
+        self._reader_ctl: list[Any] = [None, None, None]  # [stop_event, free_queues, thread]
+        self._gpu_ready: bool = False
+        self._host_ready: bool = False
+        self._target_pinned_blocks: Optional[int] = max_pinned_blocks
+        self._finalizer = weakref.finalize(
+            self,
+            _finalize_ring,
+            self._leaves,
+            self._entries,
+            self._reader_ctl,
+        )
+        self.set_pinned_budget(max_pinned_blocks)
         self.pack_s: float = time.perf_counter() - t0
-        self.is_pinned_dma: bool = bool(self._host_slabs) and all(s.is_pinned() for s in self._host_slabs)
-        self.is_page_aligned: bool = bool(self._host_slabs and (self._host_slabs[0].data_ptr() % 4096 == 0))
         if _libc_trim is not None:
             _libc_trim(0)
 
-        # 2. Strip any ComfyUI DynamicVRAM (comfy-aimdo) C-pointer handles (_v, _pin_state,
-        #    _pins, _prefetch, _comfy_graph, etc.) from template shells BEFORE deepcopy so
-        #    ModelVBAR/HostBuffer C pointers are NEVER duplicated and double-freed in tcache!
-        #    Also enable `comfy_cast_weights = True` so mixed-precision layers (e.g. FP32 t_emb
-        #    into BF16/FP16 adaln_proj under DynamicVRAM) auto-cast cleanly.
-        _AIMDO_TRANSIENT_ATTRS = (
-            "_v",
-            "_v_block",
-            "_v_block_faulted",
-            "_pin_state",
-            "_pins",
-            "_prefetch",
-            "_comfy_graph",
-            "weight_lowvram_function",
-            "bias_lowvram_function",
-        )
-        for tmpl in self._slot_templates:
-            for sub in tmpl.modules():
-                for a in _AIMDO_TRANSIENT_ATTRS:
-                    if hasattr(sub, a):
-                        try:
-                            delattr(sub, a)
-                        except Exception:
-                            pass
-                if hasattr(sub, "comfy_cast_weights"):
-                    sub.comfy_cast_weights = True
-
-        # Keep a clean 0-byte blueprint shell OUTSIDE PyTorch's `_modules` registry (via
-        # `object.__setattr__`) so host frameworks like ComfyUI DynamicVRAM/aimdo NEVER walk
-        # into it or attach `_v` / `_pin_state` HostBuffer C pointers that deepcopy would duplicate!
-        object.__setattr__(self, "_blueprint_shell", _copy.deepcopy(self._slot_templates[0]))
-
-        # Detach empty original shells from orig_blocks
-        for i in range(self._n_layers - 1, -1, -1):
-            del orig_blocks[i]
-        gc.collect()
-
         # 3. GPU arena state (allocated lazily by `ensure_gpu_ready()`)
-        self._gpu_ready: bool = False
         self._dev_slabs: list[torch.Tensor] = []
         self._resident_indices: set[int] = set()
         self._resident_slabs: dict[int, torch.Tensor] = {}
-        self._resident_blocks: dict[int, nn.Module] = {}
+        self._resident_bindings: dict[int, list[torch.Tensor]] = {}
+        self._slot_bindings: list[list[torch.Tensor]] = []
         self._stream_order: list[int] = list(range(self._n_layers))
         self._stream_pos: dict[int, int] = {i: i for i in range(self._n_layers)}
 
@@ -526,18 +597,13 @@ class StrataRingModuleList(nn.Module):
         self._start_slot: int = 0
         self._initialized_events: bool = False
 
-        # Active per-block GPU patch hooks: layer_idx -> list[(entry, patch_fn)]
-        # Plain tensors mutate transient GPU slab view in-place; QuantizedTensor entries
-        # attach transiently via ComfyUI's `weight_function` / `bias_function` hooks.
+        # Active per-block GPU patch hooks: layer_idx -> list[(entry, patch_fn)], each mutating the entry's
+        # GPU slab view in place (a QuantizedTensor view for quantized entries)
         self._active_patch_fingerprint: Any = None
         self._layer_patch_fns: dict[int, list[tuple[_SlabEntry, Callable[[torch.Tensor], None]]]] = {}
-        self._quant_layer_patch_fns: dict[int, list[tuple[_SlabEntry, Callable[[torch.Tensor], torch.Tensor]]]] = {}
         self._resident_patched_fingerprint: Any = None
 
-        # Runtime execution / interrupt / telemetry state
-        self._active_idx: int = -1
-        self._active_blk: Optional[nn.Module] = None
-        self._check_interrupt: Optional[Callable[[], None]] = None
+        # Telemetry accumulators
         self._step_count: int = 0
         self._comp_events: list[tuple[torch.cuda.Event, torch.cuda.Event]] = []
         self._dma_events: list[tuple[torch.cuda.Event, torch.cuda.Event]] = []
@@ -549,6 +615,67 @@ class StrataRingModuleList(nn.Module):
 
     def __len__(self) -> int:
         return self._n_layers
+
+    def set_pinned_budget(self, max_pinned_blocks: Optional[int]) -> None:
+        """Pin at most `max_pinned_blocks` interleaved blocks in host RAM and stream the other file-backed
+        blocks from their checkpoint file on every step. None keeps every block in RAM, pinned while ComfyUI
+        allows. Re-tiers an already packed ring."""
+        stream = max_pinned_blocks is not None
+        n_pinned = max(0, min(self._n_layers, max_pinned_blocks)) if stream else self._n_layers
+        if stream:
+            # Stay within ComfyUI's pinned-RAM cap, keeping room for the two staging buffers
+            n_pinned = min(n_pinned, int(max(0, mm.MAX_PINNED_MEMORY - 2 * self.slab_bytes) // self.slab_bytes))
+        if self._host_ready and n_pinned == self.max_pinned_blocks and stream == (self._target_pinned_blocks is not None):
+            return
+        self._target_pinned_blocks = max_pinned_blocks
+        self.max_pinned_blocks = n_pinned
+        self.release_gpu()
+        pinned_idx = _compute_interleaved_resident_indices(self._n_layers, n_pinned)
+        # Demote first, so demoted slabs are unpinned before the staging buffers and promoted slabs are pinned
+        for i in sorted(range(self._n_layers), key=lambda i: i in pinned_idx):
+            if stream and i in pinned_idx and self._src and n_pinned < self._n_layers and not self._staging:
+                # Staging gets pin budget before blocks do (a slab bounds a block's file runs)
+                self._staging = [_alloc_staging(self.slab_bytes) for _ in range(2)]
+            src = self._src.get(i)
+            if src is None:
+                continue
+            raws = [(src[e.name], e) for e in self._entries]
+            if i in pinned_idx and self._host_slabs[i] is not None:
+                continue
+            slab = _alloc_pinned_slab(self.slab_bytes) if i in pinned_idx else None
+            if stream and (slab is None or not slab.is_pinned()):  # over budget, or ComfyUI refused the pin
+                if i in self._disk_plans:
+                    continue
+                built = _build_disk_plan(raws)
+                if built is not None and (self._disk_file is None or self._disk_file.file_ref == built[1].file_ref):
+                    self._disk_file = self._disk_file or built[1]
+                    self._disk_plans[i] = built[0]
+                    self._host_slabs[i] = None
+                    continue
+            if self._host_slabs[i] is None:
+                slab = slab if slab is not None else _alloc_pinned_slab(self.slab_bytes)
+                for raw, e in raws:
+                    _pack_entry_into_slab(slab, raw, e)
+                self._host_slabs[i] = slab
+                self._disk_plans.pop(i, None)
+
+        if not self._disk_plans:
+            self._staging = []
+        elif not self._staging:
+            self._staging = [_alloc_staging(self.slab_bytes) for _ in range(2)]
+        host = [s for s in self._host_slabs if s is not None] + self._staging
+        self.is_pinned_dma: bool = bool(host) and all(s.is_pinned() for s in host)
+        self.is_page_aligned: bool = bool(host) and host[0].data_ptr() % 4096 == 0
+        self._host_ready = True
+        self._bind_host()
+
+    def __getattr__(self, name: str) -> Any:
+        # `blocks.N` resolves to layer N's module, so ComfyUI object patches such as `blocks.N.forward` apply
+        if name.isascii() and name.isdigit():
+            idx = int(name)
+            if idx < self._n_layers:
+                return self._layers[idx]
+        return super().__getattr__(name)
 
     def _save_to_state_dict(
         self,
@@ -566,7 +693,7 @@ class StrataRingModuleList(nn.Module):
         for i, slab in enumerate(self._host_slabs):
             p_idx = f"{prefix}{i}."
             for e in self._entries:
-                destination[p_idx + e.name] = _materialize_entry_view(slab, e)
+                destination[p_idx + e.name] = self._src[i][e.name] if slab is None else _materialize_entry_view(slab, e)
 
     @property
     def num_resident_blocks(self) -> int:
@@ -584,21 +711,40 @@ class StrataRingModuleList(nn.Module):
         n_ring_slots = min(2, n_streamed)
         return (n_ring_slots + num_resident) * self.slab_bytes
 
-    def _clone_shell_for_slab(self, slab: torch.Tensor) -> nn.Module:
-        import copy
+    def _slab_binding(self, slab: torch.Tensor) -> list[torch.Tensor]:
+        return [_as_binding(_materialize_entry_view(slab, e), e.is_param) for e in self._entries]
 
-        # Deep-copy 0-byte blueprint shell (zero GPU memory allocation), then bind slab views
-        shell = copy.deepcopy(self._blueprint_shell)
-        for e in self._entries:
-            view = _materialize_entry_view(slab, e)
-            _set_nested_tensor(shell, e.name, view, is_param=e.is_param)
-        return shell
+    def _bind_layer(self, idx: int, binding: list[torch.Tensor]) -> None:
+        for (parent, leaf), e, t in zip(self._leaves[idx], self._entries, binding):
+            (parent._parameters if e.is_param else parent._buffers)[leaf] = t
 
-    def _bind_template(self, slot: int, slab: torch.Tensor) -> None:
-        blk = self._slot_templates[slot]
-        for e in self._entries:
-            view = _materialize_entry_view(slab, e)
-            _set_nested_tensor(blk, e.name, view, is_param=e.is_param)
+    def _bind_host(self) -> None:
+        """Bind every layer to its unpatched CPU weights and restore ComfyUI's module attrs (the at-rest state)."""
+        for i in range(self._n_layers):
+            # Prefer the original checkpoint tensors, so a stock load of these blocks (bypassed node, another
+            # branch) sees exactly the loader's weights, file tags included
+            if i in self._src:
+                self._bind_layer(i, [_as_binding(self._src[i][e.name], e.is_param) for e in self._entries])
+            else:
+                self._bind_layer(i, self._slab_binding(self._host_slabs[i]))
+        if self._saved_run_attrs is not None:
+            for sub, name, value in self._saved_run_attrs:
+                if value is _MISSING:
+                    sub.__dict__.pop(name, None)
+                else:
+                    setattr(sub, name, value)
+            self._saved_run_attrs = None
+
+    def _apply_run_attrs(self) -> None:
+        if self._saved_run_attrs is not None:
+            return
+        self._saved_run_attrs = []
+        for blk in self._layers:
+            for sub in blk.modules():
+                for name, value in _RUN_ATTRS:
+                    if hasattr(sub, name):
+                        self._saved_run_attrs.append((sub, name, sub.__dict__.get(name, _MISSING)))
+                        setattr(sub, name, [] if value is None else value)
 
     def ensure_gpu_ready(
         self,
@@ -606,6 +752,7 @@ class StrataRingModuleList(nn.Module):
         cache_vram_gb: float = 0.0,
         vram_headroom_gb: float = 2.5,
         enable_timing: Optional[bool] = None,
+        free_vram_bytes: Optional[int] = None,
     ) -> int:
         """Allocate the 2-slot GPU ring arena and optional interleaved resident slabs.
 
@@ -617,6 +764,8 @@ class StrataRingModuleList(nn.Module):
                 `< 0`  -> auto-hybrid: use spare free VRAM above `2 * slab + vram_headroom_gb`.
             vram_headroom_gb: VRAM reserved for activations, attention, and VAE in auto mode.
             enable_timing: Optional override for CUDA event profiling.
+            free_vram_bytes: Free VRAM as the caller's memory manager sees it (defaults to the CUDA driver's
+                free memory plus PyTorch's unused cached reserve).
 
         Returns:
             Number of GPU-resident blocks allocated.
@@ -628,33 +777,28 @@ class StrataRingModuleList(nn.Module):
             self._device = new_dev
         if enable_timing is not None:
             self._enable_timing = enable_timing
+        if not self._host_ready:
+            self.set_pinned_budget(self._target_pinned_blocks)
 
         # Determine target resident block count
         target_resident = 0
-        if cache_vram_gb < 0.0:
-            # Auto-hybrid: inspect free VRAM on target device (including PyTorch's unused cached reserve)
-            free_bytes, _ = torch.cuda.mem_get_info(self._device)
-            cached_unused = max(
+        if cache_vram_gb != 0.0 and free_vram_bytes is None:
+            free_vram_bytes = torch.cuda.mem_get_info(self._device)[0] + max(
                 0,
                 torch.cuda.memory_reserved(self._device) - torch.cuda.memory_allocated(self._device),
             )
-            effective_free = free_bytes + cached_unused + self.active_vram_bytes
-            base_needed = 2 * self.slab_bytes + int(vram_headroom_gb * (1024 ** 3))
-            spare = max(0, effective_free - base_needed)
-            target_resident = min(self._n_layers, int(spare // self.slab_bytes))
-            # If all blocks except 1 fit, check whether all N fit (saves a ring slot!)
-            if target_resident == self._n_layers - 1:
-                if effective_free >= self._n_layers * self.slab_bytes + int(vram_headroom_gb * (1024 ** 3)):
-                    target_resident = self._n_layers
+        if cache_vram_gb < 0.0:
+            effective_free = free_vram_bytes + self.active_vram_bytes
+            headroom_bytes = int(vram_headroom_gb * (1024 ** 3))
+            # N, N-1 and N-2 residents all cost N slabs (0, 1 or 2 ring slots), so take all N when they fit
+            if effective_free >= self._n_layers * self.slab_bytes + headroom_bytes:
+                target_resident = self._n_layers
+            else:
+                target_resident = int(max(0, effective_free - 2 * self.slab_bytes - headroom_bytes) // self.slab_bytes)
         elif cache_vram_gb > 0.0:
             budget_bytes = int(cache_vram_gb * (1024 ** 3))
             # Safety cap against actual free VRAM so manual_gb never OOMs
-            free_bytes, _ = torch.cuda.mem_get_info(self._device)
-            cached_unused = max(
-                0,
-                torch.cuda.memory_reserved(self._device) - torch.cuda.memory_allocated(self._device),
-            )
-            effective_free = free_bytes + cached_unused + self.active_vram_bytes
+            effective_free = free_vram_bytes + self.active_vram_bytes
             safety_headroom = int(max(1.5, min(vram_headroom_gb, 2.0)) * (1024 ** 3))
             max_safe_spare = max(0, effective_free - (2 * self.slab_bytes + safety_headroom))
             safe_budget = min(budget_bytes, max_safe_spare)
@@ -662,13 +806,23 @@ class StrataRingModuleList(nn.Module):
 
         # Fast path: already allocated with identical resident count
         if self._gpu_ready and len(self._resident_indices) == target_resident:
+            for idx, binding in self._resident_bindings.items():
+                self._bind_layer(idx, binding)
+            self._apply_run_attrs()
+            if self._disk_order and self._reader is None:
+                self._start_reader(0)
             return target_resident
 
         # Reconfigure cleanly if changing resident count
         if self._gpu_ready:
             self.release_gpu()
 
-        self._resident_indices = _compute_interleaved_resident_indices(self._n_layers, target_resident)
+        # VRAM residents come from the disk tier first: disk blocks cost the most to stream
+        disk_tier = [i for i in range(self._n_layers) if i in self._disk_plans]
+        ram_tier = [i for i in range(self._n_layers) if i not in self._disk_plans]
+        n_disk_res = min(target_resident, len(disk_tier))
+        self._resident_indices = {disk_tier[j] for j in _compute_interleaved_resident_indices(len(disk_tier), n_disk_res)}
+        self._resident_indices |= {ram_tier[j] for j in _compute_interleaved_resident_indices(len(ram_tier), target_resident - n_disk_res)}
         self._stream_order = [i for i in range(self._n_layers) if i not in self._resident_indices]
         self._stream_pos = {idx: k for k, idx in enumerate(self._stream_order)}
 
@@ -678,17 +832,16 @@ class StrataRingModuleList(nn.Module):
             torch.empty(self.slab_bytes, dtype=torch.uint8, device=self._device)
             for _ in range(n_slots)
         ]
-        for slot in range(n_slots):
-            self._bind_template(slot, self._dev_slabs[slot])
+        self._slot_bindings = [self._slab_binding(slab) for slab in self._dev_slabs]
 
         # Allocate and populate interleaved resident GPU slabs
         self._resident_slabs = {}
-        self._resident_blocks = {}
         for idx in sorted(self._resident_indices):
             r_slab = torch.empty(self.slab_bytes, dtype=torch.uint8, device=self._device)
-            r_slab.copy_(self._host_slabs[idx], non_blocking=False)
             self._resident_slabs[idx] = r_slab
-            self._resident_blocks[idx] = self._clone_shell_for_slab(r_slab)
+            self._resident_bindings[idx] = self._slab_binding(r_slab)
+            self._bind_layer(idx, self._resident_bindings[idx])
+        self._apply_run_attrs()
 
         self._dma_stream = torch.cuda.Stream(device=self._device)
         self._dma_done = [torch.cuda.Event() for _ in range(max(n_slots, 1))]
@@ -697,12 +850,10 @@ class StrataRingModuleList(nn.Module):
         self._slot_patched = [False] * max(n_slots, 1)
         self._start_slot = 0
         self._initialized_events = False
-        self._resident_patched_fingerprint = None
+        self._disk_order = [i for i in self._stream_order if i in self._disk_plans]
+        self._sync_resident_patches()  # before _gpu_ready, so a failed load is redone rather than reused
         self._gpu_ready = True
-
-        # Re-apply active patches to freshly allocated resident slabs if any
-        if self._layer_patch_fns:
-            self._sync_resident_patches()
+        self._start_reader(0)
 
         return len(self._resident_indices)
 
@@ -710,16 +861,16 @@ class StrataRingModuleList(nn.Module):
         """Free all GPU VRAM slabs while keeping pinned host slabs warm in CPU RAM."""
         if not self._gpu_ready:
             return
+        self._stop_reader()
         try:
             torch.cuda.synchronize(self._device)
         except Exception:
             pass
-        for blk in self._slot_templates:
-            for e in self._entries:
-                _set_nested_tensor(blk, e.name, torch.empty(0, dtype=e.dtype), is_param=e.is_param)
         self._dev_slabs = []
+        self._slot_bindings = []
         self._resident_slabs.clear()
-        self._resident_blocks.clear()
+        self._resident_bindings.clear()
+        self._bind_host()
         self._resident_indices.clear()
         self._dma_done = []
         self._comp_done = []
@@ -732,50 +883,40 @@ class StrataRingModuleList(nn.Module):
         self._gpu_ready = False
         self._comp_events.clear()
         self._dma_events.clear()
-        self._active_idx = -1
-        self._active_blk = None
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-    def reset_stream_state(self) -> None:
-        """Cleanly synchronize and reset ring event/slot state (safe recovery after mid-step interrupt)."""
-        self._active_idx = -1
-        self._active_blk = None
-        if not self._gpu_ready:
-            return
-        try:
-            torch.cuda.synchronize(self._device)
-        except Exception:
-            pass
-        self._slot_loaded_idx = [-1] * max(len(self._dev_slabs), 1)
-        self._slot_patched = [False] * max(len(self._dev_slabs), 1)
-        self._start_slot = 0
-        self._initialized_events = False
+    def release_disk_buffers(self) -> None:
+        """Free GPU slabs plus disk-tier staging/side buffers; pinned RAM slabs stay warm. Disk buffers are
+        rebuilt lazily on the next `ensure_gpu_ready()`."""
+        self.release_gpu()
+        if self._disk_plans or self._staging:
+            self._disk_plans.clear()
+            self._staging = []
+            self._host_ready = False
+
+    def release_host_buffers(self) -> None:
+        """`release_disk_buffers`, plus the pinned slabs of file-backed blocks; all rebuilt by the next `ensure_gpu_ready()`."""
+        self.release_disk_buffers()
+        for i in self._src:  # at rest these layers are bound to their checkpoint tensors, not the slab
+            if self._host_slabs[i] is not None:
+                self._host_slabs[i] = None
+                self._host_ready = False
 
     def release_all(self) -> None:
-        """Free both GPU VRAM slabs and pinned host slabs, returning pinned RAM to the OS."""
+        """Free both GPU VRAM slabs and pinned host slabs."""
         self.release_gpu()
+        # Layer modules may outlive the ring (object patches, closures): drop their views into host memory
+        self._finalizer()
         self._host_slabs = []
+        self._disk_plans.clear()
+        self._src.clear()
+        self._staging = []
+        self._host_ready = False
         self._layer_patch_fns.clear()
-        self._quant_layer_patch_fns.clear()
         self._active_patch_fingerprint = None
-        release_pinned_host_cache(run_gc=True)
-
-    def __del__(self) -> None:
-        try:
-            self._dev_slabs = []
-            self._resident_slabs.clear()
-            self._resident_blocks.clear()
-            self._host_slabs = []
-            self._layer_patch_fns.clear()
-            self._quant_layer_patch_fns.clear()
-        except Exception:
-            pass
-        try:
-            release_pinned_host_cache(run_gc=False)
-        except Exception:
-            pass
+        gc.collect()
 
     def set_layer_patches(
         self,
@@ -792,31 +933,12 @@ class StrataRingModuleList(nn.Module):
             return
 
         resolved: dict[int, list[tuple[_SlabEntry, Callable[[torch.Tensor], None]]]] = {}
-        resolved_quant: dict[int, list[tuple[_SlabEntry, Callable[[torch.Tensor], torch.Tensor]]]] = {}
         for idx, items in layer_patch_fns.items():
-            resolved_items: list[tuple[_SlabEntry, Callable[[torch.Tensor], None]]] = []
-            resolved_q_items: list[tuple[_SlabEntry, Callable[[torch.Tensor], torch.Tensor]]] = []
-            for param_name, fn in items:
-                entry = self._entry_by_name.get(param_name)
-                if entry is None:
-                    continue
-                if entry.quant is not None:
-                    def _make_qwrap(inner_fn: Callable[[torch.Tensor], None]) -> Callable[[torch.Tensor], torch.Tensor]:
-                        def _wrap(w: torch.Tensor) -> torch.Tensor:
-                            inner_fn(w)
-                            return w
-                        return _wrap
-
-                    resolved_q_items.append((entry, _make_qwrap(fn)))
-                else:
-                    resolved_items.append((entry, fn))
+            resolved_items = [(self._entry_by_name[name], fn) for name, fn in items if name in self._entry_by_name]
             if resolved_items:
                 resolved[idx] = resolved_items
-            if resolved_q_items:
-                resolved_quant[idx] = resolved_q_items
 
         self._layer_patch_fns = resolved
-        self._quant_layer_patch_fns = resolved_quant
         self._active_patch_fingerprint = fingerprint
         # Invalidate any already-prefetched streamed slot so it gets freshly patched
         self._slot_loaded_idx = [-1] * len(self._slot_loaded_idx)
@@ -824,19 +946,30 @@ class StrataRingModuleList(nn.Module):
         if self._gpu_ready:
             self._sync_resident_patches()
 
+    def _load_base_into(self, dst: torch.Tensor, idx: int) -> None:
+        host = self._host_slabs[idx]
+        if host is not None:
+            dst.copy_(host, non_blocking=False)
+            return
+        self._stop_reader()  # staging belongs to the reader; streamed copies restart it on demand
+        plan = self._disk_plans[idx]
+        self._read_block_runs(self._disk_file, plan.runs, self._staging[0])
+        for s_off, d_off, n in plan.parts:
+            dst[d_off : d_off + n].copy_(self._staging[0][s_off : s_off + n], non_blocking=False)
+        for s_off, d_off, n in plan.side_parts:
+            dst[d_off : d_off + n].copy_(plan.side[s_off : s_off + n], non_blocking=False)
+
     def _sync_resident_patches(self) -> None:
         """Refresh GPU-resident blocks from immutable base host slabs + active patches."""
         if not self._resident_slabs:
             self._resident_patched_fingerprint = self._active_patch_fingerprint
             return
-        with torch.inference_mode():
-            for idx, r_slab in self._resident_slabs.items():
-                r_slab.copy_(self._host_slabs[idx], non_blocking=False)
-                patch_list = self._layer_patch_fns.get(idx)
-                if patch_list:
-                    for entry, fn in patch_list:
-                        view = r_slab[entry.offset : entry.offset + entry.nbytes].view(entry.dtype).view(entry.shape)
-                        fn(view)
+        for idx, r_slab in self._resident_slabs.items():
+            self._load_base_into(r_slab, idx)
+            patch_list = self._layer_patch_fns.get(idx)
+            if patch_list:
+                for entry, fn in patch_list:
+                    fn(_materialize_entry_view(r_slab, entry))
         self._resident_patched_fingerprint = self._active_patch_fingerprint
 
     def reset_stats(self) -> None:
@@ -846,20 +979,121 @@ class StrataRingModuleList(nn.Module):
 
     def _enqueue_prefetch(self, slot: int, layer_idx: int) -> None:
         assert self._dma_stream is not None
+        self._slot_loaded_idx[slot] = -1
+        self._slot_patched[slot] = False
         with torch.cuda.stream(self._dma_stream):
             self._dma_stream.wait_event(self._comp_done[slot])
             if self._enable_timing:
                 ds = torch.cuda.Event(enable_timing=True)
                 de = torch.cuda.Event(enable_timing=True)
                 ds.record(self._dma_stream)
-                self._dev_slabs[slot].copy_(self._host_slabs[layer_idx], non_blocking=True)
+                self._copy_block_to(self._dev_slabs[slot], layer_idx)
                 de.record(self._dma_stream)
                 self._dma_events.append((ds, de))
             else:
-                self._dev_slabs[slot].copy_(self._host_slabs[layer_idx], non_blocking=True)
+                self._copy_block_to(self._dev_slabs[slot], layer_idx)
             self._dma_done[slot].record(self._dma_stream)
         self._slot_loaded_idx[slot] = layer_idx
         self._slot_patched[slot] = False
+
+    def _copy_block_to(self, dst: torch.Tensor, layer_idx: int) -> None:
+        """Enqueue block `layer_idx` -> `dst` on the current (DMA) stream."""
+        host = self._host_slabs[layer_idx]
+        if host is not None:
+            dst.copy_(host, non_blocking=True)
+            return
+        plan = self._disk_plans[layer_idx]
+        k = self._take_staged(layer_idx)
+        staging = self._staging[k]
+        for s_off, d_off, n in plan.parts:
+            dst[d_off : d_off + n].copy_(staging[s_off : s_off + n], non_blocking=True)
+        for s_off, d_off, n in plan.side_parts:
+            dst[d_off : d_off + n].copy_(plan.side[s_off : s_off + n], non_blocking=True)
+        # The reader may refill staging k only after these copies have run
+        freed = torch.cuda.Event()
+        freed.record(self._dma_stream)
+        self._free[k].put(freed)
+
+    @staticmethod
+    def _read_block_runs(file: Any, runs: list[tuple[int, int, int]], staging: torch.Tensor) -> None:
+        for f_off, nbytes, s_off in runs:
+            # ComfyUI reads its own tensors from this file under the same lock
+            with file.lock:
+                staging.hostbuf.read_file_slice(file.file_ref, f_off, nbytes, offset=s_off)
+
+    @staticmethod
+    def _reader_loop(
+        ring_ref: "weakref.ReferenceType[StrataRingModuleList]",
+        pos: int,
+        free: list[queue.SimpleQueue],
+        staged: queue.SimpleQueue,
+        stop: threading.Event,
+    ) -> None:
+        k = 0
+        try:
+            while True:
+                ev = free[k].get()
+                if ev is None or stop.is_set():
+                    return
+                ev.synchronize()
+                ring = ring_ref()
+                if ring is None or stop.is_set():
+                    return
+                idx = ring._disk_order[pos]
+                staging = ring._staging[k]
+                file = ring._disk_file
+                runs = ring._disk_plans[idx].runs
+                n_disk = len(ring._disk_order)
+                del ring
+                StrataRingModuleList._read_block_runs(file, runs, staging)
+                del staging
+                staged.put((k, idx))
+                k ^= 1
+                pos = (pos + 1) % n_disk
+        except BaseException as exc:
+            staged.put((k, exc))
+
+    def _start_reader(self, pos: int) -> None:
+        """Read disk-tier blocks in stream order, from `_disk_order[pos]`, two blocks ahead of their H2D copies."""
+        if not self._disk_order:
+            return
+        self._free = [queue.SimpleQueue() for _ in self._staging]
+        for q in self._free:
+            q.put(torch.cuda.Event())
+        self._staged: queue.SimpleQueue = queue.SimpleQueue()
+        stop = threading.Event()
+        self._reader = threading.Thread(
+            target=StrataRingModuleList._reader_loop,
+            args=(weakref.ref(self), pos, self._free, self._staged, stop),
+            daemon=True,
+        )
+        self._reader_ctl[:] = [stop, self._free, self._reader]
+        self._reader.start()
+
+    def _stop_reader(self) -> None:
+        if self._reader is None:
+            return
+        _stop_reader_thread(self._reader_ctl)
+        self._reader = None
+        if self._dma_stream is not None:
+            self._dma_stream.synchronize()
+
+    def _take_staged(self, idx: int) -> int:
+        if self._reader is None:
+            self._start_reader(self._disk_order.index(idx))
+        k, got = self._staged.get()
+        if got != idx:
+            if isinstance(got, BaseException):
+                self._stop_reader()
+                raise got
+            # Out-of-order request (e.g. new patches invalidated a prefetched slot): restart reads at idx
+            self._stop_reader()
+            self._start_reader(self._disk_order.index(idx))
+            k, got = self._staged.get()
+            if isinstance(got, BaseException):
+                self._stop_reader()
+                raise got
+        return k
 
     def _apply_slot_patches(self, slot: int, layer_idx: int) -> None:
         if self._slot_patched[slot]:
@@ -869,10 +1103,8 @@ class StrataRingModuleList(nn.Module):
         if not patch_list:
             return
         slab = self._dev_slabs[slot]
-        with torch.inference_mode():
-            for entry, fn in patch_list:
-                view = slab[entry.offset : entry.offset + entry.nbytes].view(entry.dtype).view(entry.shape)
-                fn(view)
+        for entry, fn in patch_list:
+            fn(_materialize_entry_view(slab, entry))
 
     def __getitem__(self, idx: int | slice) -> _RingBlockCallable | list[_RingBlockCallable]:
         """Return lazy block proxy (or slice of proxies) with zero premature DMA."""
@@ -884,9 +1116,7 @@ class StrataRingModuleList(nn.Module):
 
     def _exec_block(self, idx: int, args: tuple, kwargs: dict) -> Any:
         """Schedule async lookahead DMA and execute block `idx` on GPU."""
-        if self._check_interrupt is not None:
-            self._check_interrupt()
-
+        mm.throw_exception_if_processing_interrupted()
         if not self._gpu_ready:
             self.ensure_gpu_ready()
 
@@ -922,12 +1152,10 @@ class StrataRingModuleList(nn.Module):
         cur = (self._start_slot + k) & 1
         nxt = (cur + 1) & 1
 
-        # Host backpressure on slot `cur`'s PREVIOUS compute (2 blocks ago):
-        # Adds 0 ms GPU stall (block k-1 is still executing on GPU) while preventing Python
-        # from queueing 50 blocks ahead so ComfyUI's Cancel/Interrupt responds within ~1 block!
+        # Keep the host at most one block ahead of the GPU (block k-1 is still computing, so no stall),
+        # so ComfyUI's Cancel lands within about a block instead of after the queued step
         self._comp_done[cur].synchronize()
-        if self._check_interrupt is not None:
-            self._check_interrupt()
+        mm.throw_exception_if_processing_interrupted()
 
         if self._slot_loaded_idx[cur] != idx:
             self._enqueue_prefetch(cur, idx)
@@ -935,11 +1163,12 @@ class StrataRingModuleList(nn.Module):
         # Wait for current block DMA to finish before patching/computing
         compute_stream.wait_event(self._dma_done[cur])
 
-        # Cross-step lookahead prefetch into the OTHER slot (`nxt != cur` always holds!)
+        out = self._exec_streamed(cur, idx, args, kwargs)
+
+        # Cross-step lookahead prefetch into the OTHER slot (`nxt != cur` always holds!). Enqueued after
+        # launching this block's compute so a host-side wait for a disk read overlaps the GPU work.
         next_idx = self._stream_order[(k + 1) % m]
         self._enqueue_prefetch(nxt, next_idx)
-
-        out = self._exec_streamed(cur, idx, args, kwargs)
 
         # Advance start slot after last streamed block so odd M finds stream_order[0] already prefetched!
         if k == m - 1:
@@ -947,48 +1176,23 @@ class StrataRingModuleList(nn.Module):
 
         return out
 
-    def _call_block_with_quant_patches(self, blk: nn.Module, idx: int, args: tuple, kwargs: dict) -> Any:
-        q_patches = self._quant_layer_patch_fns.get(idx)
-        if not q_patches:
-            return blk(*args, **kwargs)
-        restores: list[tuple[nn.Module, str, list]] = []
-        try:
-            for entry, wf in q_patches:
-                parent, leaf = _get_parent_and_leaf(blk, entry.name)
-                attr = "bias_function" if leaf == "bias" else "weight_function"
-                if hasattr(parent, attr):
-                    prev = getattr(parent, attr)
-                    restores.append((parent, attr, prev))
-                    setattr(parent, attr, [*prev, wf])
-            return blk(*args, **kwargs)
-        finally:
-            for parent, attr, prev in reversed(restores):
-                setattr(parent, attr, prev)
-
     def _exec_resident(self, idx: int, args: tuple, kwargs: dict) -> Any:
         compute_stream = torch.cuda.current_stream(self._device)
-        blk = self._resident_blocks[idx]
-        self._active_idx = idx
-        self._active_blk = blk
-        try:
-            if self._enable_timing:
-                cs = torch.cuda.Event(enable_timing=True)
-                ce = torch.cuda.Event(enable_timing=True)
-                cs.record(compute_stream)
-                out = self._call_block_with_quant_patches(blk, idx, args, kwargs)
-                ce.record(compute_stream)
-                self._comp_events.append((cs, ce))
-                return out
-            return self._call_block_with_quant_patches(blk, idx, args, kwargs)
-        finally:
-            self._active_idx = -1
-            self._active_blk = None
+        blk = self._layers[idx]
+        if self._enable_timing:
+            cs = torch.cuda.Event(enable_timing=True)
+            ce = torch.cuda.Event(enable_timing=True)
+            cs.record(compute_stream)
+            out = blk(*args, **kwargs)
+            ce.record(compute_stream)
+            self._comp_events.append((cs, ce))
+            return out
+        return blk(*args, **kwargs)
 
     def _exec_streamed(self, slot: int, idx: int, args: tuple, kwargs: dict) -> Any:
         compute_stream = torch.cuda.current_stream(self._device)
-        blk = self._slot_templates[slot]
-        self._active_idx = idx
-        self._active_blk = blk
+        blk = self._layers[idx]
+        self._bind_layer(idx, self._slot_bindings[slot])
         try:
             if self._enable_timing:
                 cs = torch.cuda.Event(enable_timing=True)
@@ -996,17 +1200,15 @@ class StrataRingModuleList(nn.Module):
                 cs.record(compute_stream)
                 if self._layer_patch_fns:
                     self._apply_slot_patches(slot, idx)
-                out = self._call_block_with_quant_patches(blk, idx, args, kwargs)
+                out = blk(*args, **kwargs)
                 ce.record(compute_stream)
                 self._comp_events.append((cs, ce))
             else:
                 if self._layer_patch_fns:
                     self._apply_slot_patches(slot, idx)
-                out = self._call_block_with_quant_patches(blk, idx, args, kwargs)
+                out = blk(*args, **kwargs)
             return out
         finally:
-            self._active_idx = -1
-            self._active_blk = None
             self._comp_done[slot].record(compute_stream)
 
     def get_stats(self, wall_sampling_s: float) -> dict[str, Any]:

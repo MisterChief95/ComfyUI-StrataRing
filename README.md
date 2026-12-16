@@ -2,7 +2,7 @@
 
 **Run full-precision 26 GB BF16 DiT models (Krea 2, Z-Image, Flux, Wan, Qwen-Image) on 8–12 GB GPUs at near-native speed — without 4-bit quantization artifacts.**
 
-Drop a single node (`StrataRing Offload`) right before `KSampler` to replace per-tensor offloading with a **zero-allocation 2-slot contiguous 4 KB page-aligned pinned ring buffer**, **cross-step PCIe lookahead prefetch**, and **zero-allocation Tensor Core `addmm_` LoRA patching**.
+Drop a single node (`StrataRing Offload`) right before `KSampler` to replace per-tensor offloading with a **zero-allocation 2-slot contiguous 4 KB page-aligned pinned ring buffer**, **cross-step PCIe lookahead prefetch**, and **in-place LoRA patching on the GPU slots**.
 
 *Inspired by [Strata](https://github.com/Niko1221/Strata) — applying tiered memory streaming and async lookahead to full-precision Diffusion Transformers in ComfyUI.*
 
@@ -23,7 +23,7 @@ Nothing magical here — **StrataRing** applies classic GPU systems engineering 
 - **1 coalesced `cudaMemcpyAsync` per DiT block:** Packs every block's parameters and buffers into a single 4 KB page-aligned, 256-byte-stride contiguous pinned host slab (`cudaMemoryTypeHost` / true hardware DMA).
 - **2-slot ping-pong GPU arena (zero runtime `cudaMalloc`):** Pre-allocates only 2 GPU block slabs; compute runs on slot `i & 1` while the dedicated DMA stream prefetches block `(i + 1) % N` into slot `(i + 1) & 1`.
 - **Cross-step lookahead prefetch:** While the last block of step `t` computes, block `0` of step `t + 1` is already arriving over PCIe (supports both even and odd block counts) — hiding **92–99.5% of PCIe transfer time** behind compute.
-- **Zero-alloc Tensor Core `addmm_` LoRA patching on immutable base slabs:** Base weights stay 1× in pinned RAM (works on 32 GB RAM machines). Standard LoRA patches execute directly in-place on transient GPU slots via cuBLAS `addmm_` (**0 bytes** temporary FP32 VRAM, **0.003 s** LoRA swap without repacking, exact fallback to `comfy.lora.calculate_weight` for DoRA/LoHa/LoKr).
+- **LoRA patching on immutable base slabs:** Base weights stay 1× in pinned RAM (works on 32 GB RAM machines). LoRA patches run in place on the transient GPU slots via `comfy.lora.calculate_weight` (LoRA swaps need no repacking).
 - **Auto-hybrid interleaved VRAM cache + ComfyUI DynamicVRAM compatibility:** Pins evenly interleaved blocks in spare VRAM above headroom when available, exposes zero-copy `_save_to_state_dict()` so ComfyUI `LoraLoader` works on cached models, and runs cleanly alongside ComfyUI's default `DynamicVRAM (comfy-aimdo)` without requiring `--disable-dynamic-vram`.
 
 ---
@@ -58,7 +58,7 @@ Nothing magical here — **StrataRing** applies classic GPU systems engineering 
 - **MiniMax H3 Video + Stereo Audio BF16 (`minimax_h3_fl2va_pruned_bf16`, `40.2 GB` + `1.82 GB` 4-step BF16 Turbo LoRA) on RTX 5070 12 GB (`pure_ring_min_vram`):**
   - `640×800`, 73 frames (`3.04 s` @ 24 fps + 32 kHz stereo AAC audio), 4 steps: **`45.55 s` sampling (`11.35 s/step`)**, **`1477 MB` ring VRAM (`6.43 GB` peak VRAM)**, **`91.7%` PCIe DMA hidden** (`78.5 ms` DMA vs `221.2 ms` compute), `+16.14 s` Video+Audio VAE decode.
   - `640×800`, 192 frames (`8.00 s` synchronized speech + audio), 4 steps: **`159.37 s` sampling (`39.78 s/step`)**, **`1477 MB` ring VRAM (`8.74 GB` peak VRAM)**, **`90.8%` PCIe DMA hidden** (`79.0 ms` DMA vs `789.6 ms` compute), `+33.49 s` VAE decode.
-  - `768×960`, 362 frames (`15.08 s` native 768p synchronized speech + audio, ~77k tokens), 4 steps: **`794.9 s` sampling (`198.6 s/step`, stock node)**, **`1477 MB` ring VRAM (`9.12 GB` peak allocated / `9.90 GB` reserved VRAM)**, `79.4 ms` DMA vs `3884.0 ms` compute per layer, `+89.9 s` VAE decode. Enabled automatically by per-layer large-LoRA streaming (`0 MB` resident LoRA VRAM) and bit-exact long-context activation VRAM savers (chunked SwiGLU MLP + early QKV free when `seq_len > 16384`). Sample clip (with 0.95s local `ChatterboxVC` voice cleanup): [minimax_h3_bf16_kate_768x960_15s_chatterboxvc.mp4](assets/minimax_h3_bf16_kate_768x960_15s_chatterboxvc.mp4).
+  - `768×960`, 362 frames (`15.08 s` native 768p synchronized speech + audio, ~77k tokens), 4 steps: **`794.9 s` sampling (`198.6 s/step`, stock node)**, **`1477 MB` ring VRAM (`9.12 GB` peak allocated / `9.90 GB` reserved VRAM)**, `79.4 ms` DMA vs `3884.0 ms` compute per layer, `+89.9 s` VAE decode. Enabled by per-layer large-LoRA streaming (`0 MB` resident LoRA VRAM) and long-context activation savers (chunked SwiGLU MLP + early QKV free, now from the KJNodes MiniMax low-memory nodes). Sample clip (with 0.95s local `ChatterboxVC` voice cleanup): [minimax_h3_bf16_kate_768x960_15s_chatterboxvc.mp4](assets/minimax_h3_bf16_kate_768x960_15s_chatterboxvc.mp4).
   - ![MiniMax H3 BF16 (40.2 GB) Video+Audio on RTX 5070 12 GB — 4-frame strip](assets/minimax_h3_bf16_kate_640x800_73f_strip.png)
 - **Native `QuantizedTensor` streaming (`int8_convrot`, `fp8`, `mxfp8`, `nvfp4`, `w4a8`) on RTX 5070 12 GB:**
   - Live ComfyUI 8-step `1024×1024` on a `13.5 GB` INT8 (`TensorWiseINT8Layout`) model: **`10.24 s`** (`829 MB` ring VRAM, `2.66 GB` peak VRAM, native INT8 Tensor Core kernel) and **`17.04 s`** with a 224-key LoRA (`3.04 GB` peak VRAM, **98.8% DMA hidden**, `0.00 s` repack).
@@ -107,6 +107,7 @@ Insert **`StrataRing Offload (Zero-Stall BF16)`** (`model_patches/memory`) **aft
 | `manual_cache_gb` | `0.0` | Extra VRAM budget (GB) for interleaved resident blocks when `vram_cache_mode = manual_gb`. |
 | `vram_headroom_gb` | `3.5` | VRAM kept free for activations, attention, and VAE in `auto_hybrid` mode. Video models (MiniMax, Wan, LTX, HunyuanVideo, CogVideo, Cosmos) are raised to at least `8.0`; use `pure_ring_min_vram` to go lower. |
 | `free_vram_after_sampling` | `True` | Frees GPU ring slabs immediately after `KSampler` finishes so VAE decode gets maximum VRAM. Pinned host slabs remain warm in CPU RAM (`0.00 s` repack on the next prompt). |
+| `max_pinned_ram_gb` | `0.0` | When ComfyUI marks the model `fast_disk` (fast storage or `--fast-disk`), pins up to this many GB of blocks in RAM and streams the rest from the checkpoint. Raise it for short or low-res jobs. Ignored otherwise. |
 | `log_stats` | `True` | Prints a 1-line summary (`hidden_dma_pct`, compute vs DMA ms, resident blocks, ring VRAM) after sampling. |
 
 ### Supported Model Families
@@ -128,8 +129,8 @@ Automatically discovers any homogeneous DiT `ModuleList` using **plain BF16/FP16
 
 ## Requirements & Notes
 
-- **System RAM:** At least `model_size + 6 GB` free RAM to hold pinned host slabs (e.g. 32 GB RAM for 12–24 GB models; 48–64 GB RAM recommended for 26 GB Krea 2 BF16).
-- **Zero-dependency core:** [`ring_streamer.py`](ring_streamer.py) has zero ComfyUI imports and can be reused directly in standalone PyTorch scripts.
+- **System RAM:** With `fast_disk`, `max_pinned_ram_gb` plus two staging blocks. Otherwise `model_size + 6 GB` free RAM, pinned up to ComfyUI's pinned-memory limit.
+- **Core:** [`ring_streamer.py`](ring_streamer.py) depends only on `comfy.model_management` and `comfy-aimdo`.
 
 ## Credits & Inspiration
 
